@@ -1131,7 +1131,7 @@ impl PropValue {
                 }
                 json!({ "date": { "start": d } })
             }
-            _ => return Err(format!("Produktive can't change a {kind} property.")),
+            _ => return Err(format!("Runtion can't change a {kind} property.")),
         })
     }
 
@@ -1947,7 +1947,7 @@ impl Client {
             .ok_or("Notion didn't start the upload.")?
             .to_owned();
         let boundary = format!(
-            "produktive-{:016x}",
+            "runtion-{:016x}",
             bytes.len() as u64 ^ 0x5eed_cafe_f00d_d00d
         );
         let mut body = format!(

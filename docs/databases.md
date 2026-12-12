@@ -2,7 +2,7 @@
 
 Choose **New database** in the [local workspace](local-workspace.md) to start with Name, Status and Due date. The same records are available in Table, Board, Calendar, Gallery and List.
 
-Choose a saved view from the tabs above the rows. On smaller windows, use the down arrow at the right of the tabs to see **All views**. A Notion view can use a different data source, layout, filter, sort or set of visible properties. New rows use the displayed source. If a view fails to load, Produktive keeps the previous view and reports the error.
+Choose a saved view from the tabs above the rows. On smaller windows, use the down arrow at the right of the tabs to see **All views**. A Notion view can use a different data source, layout, filter, sort or set of visible properties. New rows use the displayed source. If a view fails to load, Runtion keeps the previous view and reports the error.
 
 ![A database](images/database-dark.png)
 
@@ -45,7 +45,7 @@ Open a row. Its properties are listed above its content, and most change in plac
 | Number | Use a decimal point or comma. Leave the field empty to clear it. Invalid numbers keep the previous value |
 | Date | Enter a valid day as `YYYY-MM-DD`. Changing the start day preserves an existing time, time zone and end date. A range cannot start after its end |
 
-If Produktive asks you to reload an older saved date, refresh the page while online. Earlier versions only kept the start day in the offline copy. Reloading retrieves the time and end date before you edit it.
+If Runtion asks you to reload an older saved date, refresh the page while online. Earlier versions only kept the start day in the offline copy. Reloading retrieves the time and end date before you edit it.
 
 ![Choosing a status](images/row-status-dark.png)
 
@@ -55,4 +55,4 @@ Status, select and multi-select values show as pills in Notion's colours, and ch
 
 ![A row opened as a page](images/row-light.png)
 
-Produktive loads up to 500 rows at a time. When the count says **loaded**, choose **Load more** for the next group. Local search, filters, sorts and Markdown copy use the rows loaded so far.
+Runtion loads up to 500 rows at a time. When the count says **loaded**, choose **Load more** for the next group. Local search, filters, sorts and Markdown copy use the rows loaded so far.

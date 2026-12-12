@@ -712,7 +712,7 @@ impl Worker {
         let disk = self.scope.is_some();
         let first = disk && matches!(job, Job::Sync) && self.first_sync.replace(false);
         let spawned = std::thread::Builder::new()
-            .name("produktive-notion".into())
+            .name("runtion-notion".into())
             .spawn(move || match job {
                 Job::Sync => {
                     if first {
@@ -882,7 +882,7 @@ fn not_ours(e: String) -> String {
         || e.contains("Could not find")
         || e.contains("isn't shared")
     {
-        "Notion only lets Produktive change comments written through it.".to_owned()
+        "Notion only lets Runtion change comments written through it.".to_owned()
     } else {
         e
     }

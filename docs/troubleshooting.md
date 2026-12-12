@@ -2,7 +2,7 @@
 
 ## Local workspace
 
-**Can’t open the local workspace.** Close any other copy of Produktive using the same database. If the problem persists, keep the database and its companion files together and check write access to the [local folder](local-workspace.md#where-the-files-live).
+**Can’t open the local workspace.** Close any other copy of Runtion using the same database. If the problem persists, keep the database and its companion files together and check write access to the [local folder](local-workspace.md#where-the-files-live).
 
 **The sync folder is unavailable.** Local edits still work. Check **Settings → Workspace** for details. Once the folder and attachments have downloaded, choose **Sync now** or let the next check run. If you replaced or moved the folder, turn sync off and select the intended private folder again.
 
@@ -10,9 +10,9 @@
 
 ## Notion connections
 
-**Connection expired.** Produktive keeps downloaded pages available for reading. Choose **Reconnect** and paste a valid secret for the same workspace. Without downloaded pages, Produktive returns to the sign-in screen. If authentication interrupted a save, choose **Retry** after reconnecting. Pending edits cannot be sent to a different workspace.
+**Connection expired.** Runtion keeps downloaded pages available for reading. Choose **Reconnect** and paste a valid secret for the same workspace. Without downloaded pages, Runtion returns to the sign-in screen. If authentication interrupted a save, choose **Retry** after reconnecting. Pending edits cannot be sent to a different workspace.
 
-**Connected for this session.** The OS vault could not save the token. Produktive stays connected until you quit. On Linux, check that a Secret Service such as GNOME Keyring or KWallet is running.
+**Connected for this session.** The OS vault could not save the token. Runtion stays connected until you quit. On Linux, check that a Secret Service such as GNOME Keyring or KWallet is running.
 
 **The sidebar is empty, or a page is missing.** The integration only sees pages shared with it. Open the page in Notion → **⋯** → **Connections** → add the integration. Then press Ctrl R (⌘R).
 
@@ -20,17 +20,17 @@
 
 ## Saving changes
 
-You can close, quit or restart Produktive with edits pending. Reopen the same workspace to resume. Temporary connection problems retry in order, even after another offline launch. Routine saves are silent. A failed change stays available for review until you retry or confirm that you want to discard it.
+You can close, quit or restart Runtion with edits pending. Reopen the same workspace to resume. Temporary connection problems retry in order, even after another offline launch. Routine saves are silent. A failed change stays available for review until you retry or confirm that you want to discard it.
 
 **Couldn’t save to Notion.** Check that the page is shared with the integration and that it has **Update content** and **Insert content**. The first rejected change pauses later edits. After correcting the problem choose **Retry**. If a move saved its new block but could not remove the original, Retry only attempts the removal.
 
-**Save outcome unknown.** Check the page in Notion first. If you quit during a request or lose the reply, the new item may already exist. Produktive pauses to avoid creating a duplicate. Choose **Retry** only if the change is missing.
+**Save outcome unknown.** Check the page in Notion first. If you quit during a request or lose the reply, the new item may already exist. Runtion pauses to avoid creating a duplicate. Choose **Retry** only if the change is missing.
 
 **Discard…** opens a confirmation. Copy any work you want to keep first. **Discard all** removes all unsent changes for this workspace and reloads it. Changes already accepted by Notion stay there.
 
 **Local save failed.** Choose **Keep working**, check free space and write access to the [local state folder](connect-notion.md#what-stays-on-your-computer), then retry. Leaving without a local copy can lose edits.
 
-**Can’t open local changes.** Close any other Produktive window using that workspace, then reopen it. If the error persists, keep the outbox folder intact. Produktive protects the existing copy and prevents new edits when the queue is unavailable.
+**Can’t open local changes.** Close any other Runtion window using that workspace, then reopen it. If the error persists, keep the outbox folder intact. Runtion protects the existing copy and prevents new edits when the queue is unavailable.
 
 **The comments pane asks for capabilities.** Turn on **Read comments** and **Insert comments** for the integration.
 

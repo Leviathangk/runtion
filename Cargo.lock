@@ -3298,31 +3298,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "produktive"
-version = "0.1.0"
-dependencies = [
- "block2 0.6.2",
- "futures-lite",
- "keyring",
- "notra-ui-rune",
- "objc2 0.6.5",
- "objc2-foundation 0.3.2",
- "rune",
- "rune-headless",
- "rune-kit",
- "self-replace",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sqlx",
- "time",
- "ureq",
- "url",
- "uuid",
- "winresource",
-]
-
-[[package]]
 name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4079,6 +4054,31 @@ dependencies = [
  "wl-clipboard-rs",
  "x11rb",
  "zeroize",
+]
+
+[[package]]
+name = "runtion"
+version = "0.1.0"
+dependencies = [
+ "block2 0.6.2",
+ "futures-lite",
+ "keyring",
+ "notra-ui-rune",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "rune",
+ "rune-headless",
+ "rune-kit",
+ "self-replace",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "time",
+ "ureq",
+ "url",
+ "uuid",
+ "winresource",
 ]
 
 [[package]]

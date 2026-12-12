@@ -124,28 +124,20 @@ impl App {
                 "Checking for updates…".to_string(),
                 None,
             ),
-            Update::Installing(v) => (
-                ToastKind::Loading,
-                format!("Installing Produktive {v}…"),
-                None,
-            ),
+            Update::Installing(v) => (ToastKind::Loading, format!("Installing Runtion {v}…"), None),
             Update::Available(r) => (
                 ToastKind::Info,
-                format!("Produktive {} is available", r.version),
+                format!("Runtion {} is available", r.version),
                 Some(12.),
             ),
             Update::Ready(v) => (
                 ToastKind::Success,
-                format!("Produktive {v} is ready"),
+                format!("Runtion {v} is ready"),
                 Some(12.),
             ),
             Update::Failed(e) => (ToastKind::Error, format!("Update failed. {e}"), Some(10.)),
             Update::UpToDate if self.automatic_check => return,
-            Update::UpToDate => (
-                ToastKind::Success,
-                "Produktive is up to date".into(),
-                Some(4.),
-            ),
+            Update::UpToDate => (ToastKind::Success, "Runtion is up to date".into(), Some(4.)),
         };
         self.notify(Topic::Update, kind, message, now, seconds);
     }

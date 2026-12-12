@@ -26,7 +26,7 @@ pub enum IconStyle {
     Solid,
 }
 
-/// What opens when Produktive starts.
+/// What opens when Runtion starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Startup {
     /// The tabs and page left open last time.
@@ -145,7 +145,7 @@ impl Pane {
                 "Last session restores your open tabs. Home starts with the first page in the workspace."
             }
             Self::Updates => {
-                "Automatic updates install in the background. Restart Produktive to use the new version."
+                "Automatic updates install in the background. Restart Runtion to use the new version."
             }
             Self::Workspace => {
                 "Use the workspace menu in the sidebar to switch between connected workspaces."
@@ -589,10 +589,7 @@ fn detail(s: &App, look: &Look, t: &nu::Theme) -> El {
         Update::Ready(v) => ("Restart", format!("{v} is ready")),
         Update::Failed(e) => ("Try again", e.clone()),
         Update::UpToDate => ("Check now", "You’re up to date".to_owned()),
-        Update::Idle => (
-            "Check now",
-            format!("Produktive {}", crate::updater::VERSION),
-        ),
+        Update::Idle => ("Check now", format!("Runtion {}", crate::updater::VERSION)),
     };
     let check = nu::Button::new(label)
         .icon(match s.update {

@@ -90,7 +90,7 @@ fn lease(path: &Path) -> DbResult<File> {
     let lease = secure_file(&path.with_extension("lock"))?;
     lease.try_lock().map_err(|e| match e {
         std::fs::TryLockError::WouldBlock => {
-            "This local workspace is already open in another Produktive window.".to_owned()
+            "This local workspace is already open in another Runtion window.".to_owned()
         }
         std::fs::TryLockError::Error(e) => display(e),
     })?;
@@ -154,7 +154,7 @@ async fn connect(path: &Path) -> DbResult<(Option<File>, SqliteConnection, Conte
             tx.commit().await?;
         }
         1 => {}
-        _ => return Err("This workspace needs a newer version of Produktive.".into()),
+        _ => return Err("This workspace needs a newer version of Runtion.".into()),
     }
     let contents = read(&mut db).await?;
     Ok((lease, db, contents))
@@ -279,7 +279,7 @@ impl Store {
         let (tx, tasks) = mpsc::channel();
         let (close, closed) = mpsc::channel();
         std::thread::Builder::new()
-            .name("produktive-sqlite".into())
+            .name("runtion-sqlite".into())
             .spawn(move || {
                 let (lease, mut db, contents) = match block_on(connect(&path)) {
                     Ok(open) => open,
@@ -360,7 +360,7 @@ pub(super) fn export(database: &Path, destination: &Path, bytes: &[u8]) -> Resul
             return Err("Choose a location outside the active database.".to_string());
         }
     }
-    let tmp = folder.join(format!(".produktive-{}.tmp", new_id()));
+    let tmp = folder.join(format!(".runtion-{}.tmp", new_id()));
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]

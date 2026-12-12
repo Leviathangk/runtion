@@ -91,11 +91,11 @@ fn digest(bytes: &[u8]) -> String {
 #[cfg(test)]
 fn root() -> io::Result<PathBuf> {
     // Use one shared directory for the independent launches of the restart test.
-    let id = std::env::var("PRODUKTIVE_TEST_OUTBOX_ID")
+    let id = std::env::var("RUNTION_TEST_OUTBOX_ID")
         .ok()
         .and_then(|v| v.parse::<u128>().ok())
         .unwrap_or_else(crate::tests::run_id);
-    Ok(std::env::temp_dir().join(format!("produktive-outbox-test-{id}")))
+    Ok(std::env::temp_dir().join(format!("runtion-outbox-test-{id}")))
 }
 
 #[cfg(not(test))]
@@ -145,7 +145,7 @@ impl Disk {
         lease.try_lock().map_err(|e| match e {
             fs::TryLockError::WouldBlock => io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "This workspace is open in another Produktive window.",
+                "This workspace is open in another Runtion window.",
             ),
             fs::TryLockError::Error(e) => e,
         })?;

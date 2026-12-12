@@ -9,8 +9,13 @@ use std::sync::Arc;
 pub(super) type Heads = BTreeMap<String, Arc<Revision>>;
 type Clock = BTreeMap<String, u64>;
 pub(super) type Threads = BTreeMap<String, Vec<Comment>>;
-pub(crate) const FILE_PREFIX: &str = "produktive://attachment/";
-pub(crate) const LINK_PREFIX: &str = "produktive://page/";
+pub(crate) const FILE_PREFIX: &str = "runtion://attachment/";
+pub(crate) const LINK_PREFIX: &str = "runtion://page/";
+
+pub(crate) fn attachment_id(url: &str) -> Option<&str> {
+    url.strip_prefix(FILE_PREFIX)
+        .or_else(|| url.strip_prefix("produktive://attachment/"))
+}
 
 pub(crate) fn new_id() -> String {
     // Stable tree keys for isolated visual fixtures. A normal local library
@@ -67,7 +72,7 @@ impl Page {
 
     fn media(&self, out: &mut BTreeSet<String>) {
         let mut add = |url: &str| {
-            if let Some(id) = url.strip_prefix(FILE_PREFIX) {
+            if let Some(id) = attachment_id(url) {
                 out.insert(id.to_owned());
             }
         };

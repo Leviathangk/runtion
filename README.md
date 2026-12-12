@@ -1,12 +1,12 @@
 <img src="packaging/icon.png" width="84" height="84" alt="">
 
-# Produktive
+# Runtion
 
 Write notes, plan projects and organise databases in a native desktop app for macOS, Windows and Linux. Start with **Use local workspace** for a private SQLite library, or **Connect to Notion** to work on shared pages. Switch between them from the top of the sidebar.
 
 The local workspace works without an account. On a Mac, you can turn on **Settings → Workspace → iCloud sync** and choose a private iCloud Drive folder. [Local workspace and sync](docs/local-workspace.md)
 
-![A page in Produktive, dark](docs/images/page-dark.png)
+![A page in Runtion, dark](docs/images/page-dark.png)
 
 | | |
 | --- | --- |
@@ -36,26 +36,26 @@ These screenshots use test data. Your local workspace starts empty.
 - **Back and forward** (Ctrl/⌘ [ and ]), **reload** (Ctrl/⌘ R), **sidebar** (Ctrl/⌘ Shift B).
 - **Settings** (Ctrl/⌘ ,) lets you choose a theme, icon style and window translucency, set page defaults, choose what opens at launch and manage updates. The window remembers its size.
 - **Live.** The open page checks every 30 seconds whether it changed in Notion and reloads if so (never while you're typing or saving), and the sidebar resyncs every 5 minutes.
-- **Offline.** Read and edit downloaded pages, then close Produktive when you're done. Reopen the same workspace to resume syncing. Unfinished lines and comment drafts stay with their page or discussion.
+- **Offline.** Read and edit downloaded pages, then close Runtion when you're done. Reopen the same workspace to resume syncing. Unfinished lines and comment drafts stay with their page or discussion.
 - **Translucent window** over the desktop where the platform blurs (macOS, Windows 11, Wayland), solid elsewhere. Turn it off from the account menu.
 - Light and dark follow the system.
 
-In a Notion workspace, Produktive stores pending changes and uploads locally and sends them to Notion in order. Routine saves are silent. If a change fails, a notification offers recovery actions. If the result is unknown, check Notion before retrying to avoid a duplicate. [Recovering unsaved changes](docs/troubleshooting.md#saving-changes) · [Notion cache and pending changes](docs/connect-notion.md#what-stays-on-your-computer)
+In a Notion workspace, Runtion stores pending changes and uploads locally and sends them to Notion in order. Routine saves are silent. If a change fails, a notification offers recovery actions. If the result is unknown, check Notion before retrying to avoid a duplicate. [Recovering unsaved changes](docs/troubleshooting.md#saving-changes) · [Notion cache and pending changes](docs/connect-notion.md#what-stays-on-your-computer)
 
 ## Download
 
-Grab the build for your computer from the [latest release](https://github.com/lassejlv/produktive/releases/latest):
+Grab the build for your computer from the [latest release](https://github.com/lassejlv/runtion/releases/latest):
 
 | Platform | File |
 | --- | --- |
-| macOS, Apple silicon | `Produktive-<version>-aarch64-apple-darwin.dmg` (or `.zip`) |
-| macOS, Intel | `Produktive-<version>-x86_64-apple-darwin.dmg` (or `.zip`) |
-| Windows, x64 | `Produktive-<version>-x86_64-pc-windows-msvc.zip` |
-| Windows, Arm | `Produktive-<version>-aarch64-pc-windows-msvc.zip` |
-| Linux, x64 | `produktive-<version>-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux, Arm | `produktive-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS, Apple silicon | `Runtion-<version>-aarch64-apple-darwin.dmg` (or `.zip`) |
+| macOS, Intel | `Runtion-<version>-x86_64-apple-darwin.dmg` (or `.zip`) |
+| Windows, x64 | `Runtion-<version>-x86_64-pc-windows-msvc.zip` |
+| Windows, Arm | `Runtion-<version>-aarch64-pc-windows-msvc.zip` |
+| Linux, x64 | `runtion-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux, Arm | `runtion-<version>-aarch64-unknown-linux-gnu.tar.gz` |
 
-On macOS, open the DMG (or unzip) and drag Produktive to Applications: the app is signed with Developer ID and notarized by Apple. The Windows builds aren't signed yet, so choose **More info** → **Run anyway** if SmartScreen asks.
+On macOS, open the DMG (or unzip) and drag Runtion to Applications: the app is signed with Developer ID and notarized by Apple. The Windows builds aren't signed yet, so choose **More info** → **Run anyway** if SmartScreen asks.
 
 **Updates.** Release builds check at startup and every six hours. **Install updates automatically** controls whether a scheduled check can install a release. **Check now** in Settings only checks. Choose **Install** in the notification or Settings to download and verify the release, then **Restart**. The new session resumes pending changes.
 
@@ -63,9 +63,9 @@ On macOS, open the DMG (or unzip) and drag Produktive to Applications: the app i
 
 1. Make an internal connection in the [Notion Developer portal](https://app.notion.com/developers/connections). Enable Read, Update and Insert content, plus Read and Insert comments for the comments pane.
 2. Share the pages you want with the connection in Notion.
-3. Paste the API token into **Integration secret** on Produktive's sign-in screen and choose **Connect to Notion**. Produktive checks the token with Notion and stores it in the OS vault when available. [The full guide](docs/connect-notion.md).
+3. Paste the API token into **Integration secret** on Runtion's sign-in screen and choose **Connect to Notion**. Runtion checks the token with Notion and stores it in the OS vault when available. [The full guide](docs/connect-notion.md).
 
-`NOTION_TOKEN=ntn_… produktive` works too, and wins over a saved secret.
+`NOTION_TOKEN=ntn_… runtion` works too, and wins over a saved secret.
 
 Use **How to get a secret** for setup help. Once connected, choose **Add a workspace…** in the sidebar's workspace menu to connect another account.
 
@@ -96,7 +96,7 @@ cargo run -- --snap out/page.png --scene page --theme dark --scale 2
 cargo run -- --script scripts/search-open.json --snap out/after.png --at mark:end
 ```
 
-Rune is pre-release: every Rune crate and the `[patch.crates-io]` table pin `dev` at `7415d79` (2026-12-11), the commit Notra UI is built against. The controls (buttons, menus, dialogs, inputs, switches, segmented controls, tooltips, the emoji picker) are [Notra UI](https://ui.usenotra.com)'s, through [notra-ui-rune](https://github.com/lassejlv/notra-ui-rune), in Produktive's own colours (`notra_theme` in `src/view.rs`); `src/ui.rs` draws Notra's popup card and rows for the pickers Notra has no component for. The sidebar, the window's layout and the page itself are Produktive's.
+Rune is pre-release: every Rune crate and the `[patch.crates-io]` table pin `dev` at `7415d79` (2026-12-11), the commit Notra UI is built against. The controls (buttons, menus, dialogs, inputs, switches, segmented controls, tooltips, the emoji picker) are [Notra UI](https://ui.usenotra.com)'s, through [notra-ui-rune](https://github.com/lassejlv/notra-ui-rune), in Runtion's own colours (`notra_theme` in `src/view.rs`); `src/ui.rs` draws Notra's popup card and rows for the pickers Notra has no component for. The sidebar, the window's layout and the page itself are Runtion's.
 
 ### Interface icons
 

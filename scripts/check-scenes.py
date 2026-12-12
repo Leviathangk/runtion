@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT = ROOT / "target" / "debug" / ("produktive.exe" if os.name == "nt" else "produktive")
+DEFAULT = ROOT / "target" / "debug" / ("runtion.exe" if os.name == "nt" else "runtion")
 
 
 def walk(node):
@@ -27,7 +27,7 @@ def check(condition, message):
 def verify(binary, folder, all_scenes):
     folder.mkdir(parents=True, exist_ok=True)
     count = 0
-    env = dict(os.environ, PRODUKTIVE_DEMO="1", PRODUKTIVE_NO_UPDATE="1")
+    env = dict(os.environ, RUNTION_DEMO="1", RUNTION_NO_UPDATE="1")
     env.pop("NOTION_TOKEN", None)
 
     def invoke(*args):
@@ -197,7 +197,7 @@ def verify(binary, folder, all_scenes):
                 check("login" in boxes and not {"workspace", "nav-home", "doc-title", "new-tab"}.intersection(boxes),
                       f"{label} workspace behind signed-out form")
                 aligned(boxes["connect-token"][0] + boxes["connect-token"][2] / 2, width / 2)
-                check(nodes["login-title"]["name"] == "Welcome to Produktive", f"{label} wrong branding")
+                check(nodes["login-title"]["name"] == "Welcome to Runtion", f"{label} wrong branding")
                 if scene != "login-checking":
                     visible("login-local")
                     aligned(edge("login-local"), edge("connect-submit"))
@@ -289,7 +289,7 @@ def verify(binary, folder, all_scenes):
     scenes = invoke("--list-scenes").splitlines() if all_scenes else [
         "page", "comments", "icon-picker", "database", "settings", "save-failed", "save-quit"
     ]
-    check(bool(scenes), "No scenes returned by Produktive")
+    check(bool(scenes), "No scenes returned by Runtion")
     for name in scenes:
         render(name)
         render(name, standard)
@@ -326,7 +326,7 @@ def verify(binary, folder, all_scenes):
         # A checked radio button alone misses stale artwork on controls whose
         # drawing was reused from the previous frame in optimized builds.
         events = json.loads((ROOT / "scripts/icon-styles.json").read_text(encoding="utf-8"))["events"]
-        with tempfile.TemporaryDirectory(prefix="produktive-icons-") as directory:
+        with tempfile.TemporaryDirectory(prefix="runtion-icons-") as directory:
             for style in ("outline", "solid", "two-tone"):
                 end = next(i for i, event in enumerate(events)
                            if event["type"] == "mark" and event["name"] == style)
@@ -355,5 +355,5 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, help="Keep the PNG and JSON files in this folder.")
     parser.add_argument("--all", action="store_true", help="Render every bundled test scene.")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="produktive-scenes-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="runtion-scenes-") as scratch:
         verify(args.binary.resolve(), (args.output or Path(scratch)).resolve(), args.all)

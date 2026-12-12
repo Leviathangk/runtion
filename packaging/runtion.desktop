@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Produktive
+Name=Runtion
 Comment=Local notes, databases and Notion workspaces
-Exec=produktive
-Icon=produktive
+Exec=runtion
+Icon=runtion
 Categories=Office;Utility;
 Terminal=false
-StartupWMClass=produktive
+StartupWMClass=runtion

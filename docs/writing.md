@@ -1,6 +1,6 @@
 # Writing and editing
 
-In a [local workspace](local-workspace.md), Produktive saves your edits in the SQLite database on this computer. In a Notion workspace, it sends edits to Notion in order. You can close the app while offline or while changes are pending. Sync resumes when you reopen the same workspace with a connection. A failed save shows a notification with recovery actions. [What to do when a save fails](troubleshooting.md#saving-changes)
+In a [local workspace](local-workspace.md), Runtion saves your edits in the SQLite database on this computer. In a Notion workspace, it sends edits to Notion in order. You can close the app while offline or while changes are pending. Sync resumes when you reopen the same workspace with a connection. A failed save shows a notification with recovery actions. [What to do when a save fails](troubleshooting.md#saving-changes)
 
 ## Edit text in place
 
@@ -52,7 +52,7 @@ Paste an image to preview it on the page. Wait for the upload to finish before c
 
 ## Tables
 
-Click a cell to type. **Tab** and **Shift+Tab** move between editable cells, skipping highlights. **Return** goes down and adds a row below the last one. **Escape** leaves the cell. Hover the table and choose **+** to add a row. If a row contains a mention that Produktive cannot write back, edit that row in Notion to preserve the mention.
+Click a cell to type. **Tab** and **Shift+Tab** move between editable cells, skipping highlights. **Return** goes down and adds a row below the last one. **Escape** leaves the cell. Hover the table and choose **+** to add a row. If a row contains a mention that Runtion cannot write back, edit that row in Notion to preserve the mention.
 
 ## Files
 
@@ -80,7 +80,7 @@ The last line of every page is an empty line that says *Write something…*. Typ
 | `> ` | Quote |
 | `---` | Divider |
 
-After **Return** the next line stays open. **Escape** discards the unfinished line. When you switch pages or close a tab, Produktive keeps that line as a draft on its original page. On connected pages with a Notion ID, drafts are also kept locally between launches.
+After **Return** the next line stays open. **Escape** discards the unfinished line. When you switch pages or close a tab, Runtion keeps that line as a draft on its original page. On connected pages with a Notion ID, drafts are also kept locally between launches.
 
 ## Tick to-dos
 
@@ -97,12 +97,12 @@ Hover a block and two buttons show on its left, as in Notion:
 
 The block menu has:
 
-- **Turn into**: text, heading 1–3, bulleted or numbered list, to-do, toggle, quote or callout. Notion's API can't change a block's type, so Produktive puts a new block of the new type in its place and removes the old one.
-- **Duplicate** copies a supported block and its descendants below it. Expand nested toggles first. Produktive explains when a block cannot be copied completely.
+- **Turn into**: text, heading 1–3, bulleted or numbered list, to-do, toggle, quote or callout. Notion's API can't change a block's type, so Runtion puts a new block of the new type in its place and removes the old one.
+- **Duplicate** copies a supported block and its descendants below it. Expand nested toggles first. Runtion explains when a block cannot be copied completely.
 - **Copy link to block**: a link that opens the page at this block.
 - **Delete**: removes the block. Notion keeps it in the page history.
 
-Moving and changing a block’s type both create a replacement and remove the original. Produktive protects blocks with children, including collapsed toggles whose contents have yet to load. If only the removal fails, **Retry** repeats just that step.
+Moving and changing a block’s type both create a replacement and remove the original. Runtion protects blocks with children, including collapsed toggles whose contents have yet to load. If only the removal fails, **Retry** repeats just that step.
 
 ## Tabs
 
@@ -119,9 +119,9 @@ Hover a page in the sidebar for its **⋯** (or right-click it): new page inside
 - **Icon** opens the emoji picker. Choose **Add icon** if the page has none. To remove an icon, open the page’s **⋯** menu and choose **Remove icon**.
 - **Add cover** opens the image picker in a local workspace or adds an image from the gallery in a Notion workspace. Hover the cover and choose **Change cover** to replace or remove it.
 - **Font, small text, full width, lock**: the page's **⋯** menu sets the font (default, serif or mono), small text, full width, and **Lock page**, which stops edits to the page here. Notion's API doesn't carry these, so they're kept on this computer and don't show in Notion.
-- **Move to trash**: **⋯** → **Move to trash**, or right-click it in the sidebar. Produktive asks first. Pages inside it go too. For a few seconds afterwards **Undo** at the bottom of the window brings them back, and Notion keeps them in its trash for 30 days.
+- **Move to trash**: **⋯** → **Move to trash**, or right-click it in the sidebar. Runtion asks first. Pages inside it go too. For a few seconds afterwards **Undo** at the bottom of the window brings them back, and Notion keeps them in its trash for 30 days.
 - **Copy link** and **Open in Notion** are in the same menus.
-- **Copy as Markdown** in the **⋯** menu includes the current editor contents and unfinished line. It preserves checkboxes, links, code, tables and loaded nested blocks. Expand collapsed sections first for a complete copy. Produktive warns if some content is unavailable. A database copies the loaded rows in its current view, with the visible columns, local filters and sorts.
+- **Copy as Markdown** in the **⋯** menu includes the current editor contents and unfinished line. It preserves checkboxes, links, code, tables and loaded nested blocks. Expand collapsed sections first for a complete copy. Runtion warns if some content is unavailable. A database copies the loaded rows in its current view, with the visible columns, local filters and sorts.
 
 ## Comments
 
@@ -129,7 +129,7 @@ The speech-bubble button in the toolbar (Ctrl Shift M, ⌘⇧M on macOS) opens t
 
 Each page and block keeps its own comment draft. If a post is refused, look for the text in its original discussion. On narrow windows the sidebar can hide while the discussion is open. Close comments to get the previous layout back.
 
-To talk about one block, open its menu (the **⋮⋮** handle or a right-click) and pick **Comment**. The pane then shows that block's comments under a quote of it, and what you add goes on the block; **Page** goes back to the page's own. Blocks with comments show a count in the right margin that opens them. Notion's API lists comments one block at a time, so when a page opens Produktive asks about its first 40 blocks with text, slowly and in the background, and the counts appear as the answers come.
+To talk about one block, open its menu (the **⋮⋮** handle or a right-click) and pick **Comment**. The pane then shows that block's comments under a quote of it, and what you add goes on the block; **Page** goes back to the page's own. Blocks with comments show a count in the right margin that opens them. Notion's API lists comments one block at a time, so when a page opens Runtion asks about its first 40 blocks with text, slowly and in the background, and the counts appear as the answers come.
 
 ![Comments on a block](images/block-comments-dark.png)
 

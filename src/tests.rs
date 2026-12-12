@@ -1469,7 +1469,7 @@ fn slash_makes_code_blocks_ready_to_type() {
 #[test]
 fn dropped_files_become_file_blocks() {
     let mut rt = runtime();
-    let dir = std::env::temp_dir().join(format!("produktive-drop-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("runtion-drop-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a scratch folder");
     let pdf = dir.join("Plan.pdf");
     let clip = dir.join("Demo.mp4");
@@ -1678,7 +1678,7 @@ fn a_page_copies_as_markdown() {
         "- Tick to-dos and edit text in place; changes go straight to Notion\n  - Keeps **bold**",
         "```shell\nexport NOTION_TOKEN=ntn_…\ncargo run --release\n```",
         "[link](https://www.notion.so)",
-        "> 👋 This is Produktive",
+        "> 👋 This is Runtion",
     ] {
         assert!(md.contains(want), "missing {want:?} in:\n{md}");
     }
@@ -1941,7 +1941,7 @@ fn live_writes_toggles() {
         .create_page(
             &Parent::Page(host.id.clone()),
             "title",
-            "Produktive toggle test",
+            "Runtion toggle test",
         )
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
@@ -2375,7 +2375,7 @@ fn live_writes_block_comments() {
         .create_page(
             &Parent::Page(host.id.clone()),
             "title",
-            "Produktive block comment test",
+            "Runtion block comment test",
         )
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
@@ -2414,7 +2414,7 @@ fn live_writes_mentions() {
         .create_page(
             &Parent::Page(host.id.clone()),
             "title",
-            "Produktive mention test",
+            "Runtion mention test",
         )
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
@@ -2488,7 +2488,7 @@ fn live_writes_table() {
         .create_page(
             &Parent::Page(host.id.clone()),
             "title",
-            "Produktive table test",
+            "Runtion table test",
         )
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
@@ -2574,14 +2574,14 @@ fn live_writes_files() {
         .create_page(
             &Parent::Page(host.id.clone()),
             "title",
-            "Produktive upload test",
+            "Runtion upload test",
         )
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
     let result = (|| -> Result<(), String> {
         for (name, bytes) in [
             ("dot.png", PNG),
-            ("notes.txt", b"Produktive upload test".as_slice()),
+            ("notes.txt", b"Runtion upload test".as_slice()),
             ("plan.pdf", b"%PDF-1.4\n%%EOF\n".as_slice()),
         ] {
             let (kind, mime) = paste::file_kind(name);
@@ -2630,11 +2630,7 @@ fn live_writes_code() {
         .find(|i| i.kind == Kind::Page && i.parent == Parent::Workspace)
         .expect("a top-level page to write under");
     let page = c
-        .create_page(
-            &Parent::Page(host.id.clone()),
-            "title",
-            "Produktive code test",
-        )
+        .create_page(&Parent::Page(host.id.clone()), "title", "Runtion code test")
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
     let result = (|| -> Result<(), String> {
@@ -2702,7 +2698,7 @@ fn live_writes_schema() {
         .create_page(
             &Parent::Page(host.id.clone()),
             "title",
-            "Produktive schema test",
+            "Runtion schema test",
         )
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
@@ -2833,7 +2829,7 @@ fn live_writes_round_trip() {
         .create_page(
             &Parent::Page(host.id.clone()),
             "title",
-            "Produktive write test",
+            "Runtion write test",
         )
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
@@ -2853,12 +2849,7 @@ fn live_writes_round_trip() {
             Some(&mid.id),
         )?;
         c.delete_block(&mid.id)?;
-        c.set_title(
-            &page.id,
-            Kind::Page,
-            "title",
-            "Produktive write test, renamed",
-        )?;
+        c.set_title(&page.id, Kind::Page, "title", "Runtion write test, renamed")?;
         let gallery = crate::style::cover_url("gradients_2.png");
         c.set_cover(&page.id, Kind::Page, Some(&gallery))?;
         let doc = c.open(&page.id, Kind::Page)?;
@@ -2867,7 +2858,7 @@ fn live_writes_round_trip() {
         };
         let kinds: Vec<&str> = blocks.iter().filter_map(|b| b.kind.api_name()).collect();
         eprintln!("blocks: {kinds:?}, title: {}", doc.title);
-        assert_eq!(doc.title, "Produktive write test, renamed");
+        assert_eq!(doc.title, "Runtion write test, renamed");
         assert_eq!(
             doc.cover.as_deref(),
             Some(gallery.as_str()),
@@ -3010,11 +3001,7 @@ fn live_writes_round_trip() {
                 .is_some_and(|t| t.children.iter().any(|b| b.id == nested.id)),
             "a block appended to a to-do sits inside it"
         );
-        let inner = c.create_page(
-            &Parent::Page(host.id.clone()),
-            "title",
-            "Produktive move test",
-        )?;
+        let inner = c.create_page(&Parent::Page(host.id.clone()), "title", "Runtion move test")?;
         c.move_page(&inner.id, &page.id)?;
         assert_eq!(
             c.parent_of(&inner.id)?,
@@ -3097,7 +3084,7 @@ fn live_writes_round_trip() {
         .map(|col| col.name.clone())
         .unwrap_or_default();
     let row = c
-        .create_page(&Parent::Database(db), &title, "Produktive property test")
+        .create_page(&Parent::Database(db), &title, "Runtion property test")
         .expect("a row is made");
     let props = (|| -> Result<Vec<String>, String> {
         let mut done = Vec::new();

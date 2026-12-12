@@ -281,7 +281,7 @@ fn a_partial_move_restarts_with_delete_and_resolves_following_edits() {
 #[test]
 fn dropped_files_are_copied_before_close_even_if_the_source_moves() {
     let key = "durable-file";
-    let root = std::env::temp_dir().join(format!("produktive-drop-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("runtion-drop-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("example.txt");
     std::fs::write(&path, b"attachment survived the restart").unwrap();
@@ -339,7 +339,7 @@ fn finished_upload_does_not_run_again_after_an_interrupted_append() {
 fn separate_processes_recover_and_clear_the_same_queue() {
     use std::process::Command;
     let key = "restart-across-processes";
-    match std::env::var("PRODUKTIVE_TEST_OUTBOX_STEP").as_deref() {
+    match std::env::var("RUNTION_TEST_OUTBOX_STEP").as_deref() {
         Ok("close") => {
             let mut rt = runtime();
             rt.state.worker = Some(writer(AWAY, key));
@@ -388,9 +388,9 @@ fn separate_processes_recover_and_clear_the_same_queue() {
             for step in ["close", "reopen", "verified"] {
                 let output=Command::new(std::env::current_exe().unwrap())
                     .args(["--exact","tests::network::outbox::separate_processes_recover_and_clear_the_same_queue","--test-threads=1"])
-                    .env("PRODUKTIVE_TEST_OUTBOX_ID",run_id().to_string())
-                    .env("PRODUKTIVE_TEST_OUTBOX_STEP",step)
-                    .env("PRODUKTIVE_NO_UPDATE","1")
+                    .env("RUNTION_TEST_OUTBOX_ID",run_id().to_string())
+                    .env("RUNTION_TEST_OUTBOX_STEP",step)
+                    .env("RUNTION_NO_UPDATE","1")
                     .env_remove("NOTION_TOKEN")
                     .output().unwrap();
                 let stdout = String::from_utf8_lossy(&output.stdout);
@@ -509,7 +509,7 @@ fn a_confirmed_discard_clears_the_durable_copy_but_cancelling_does_not() {
 
 #[test]
 fn http_in_flight_at_exit_is_not_a_license_to_create_twice() {
-    // Hold the first connection open without answering. Produktive must be
+    // Hold the first connection open without answering. Runtion must be
     // able to close while the server may have committed the append.
     let key = "in-flight-at-close";
     let server = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -413,7 +413,7 @@ impl crate::App {
         let wake = self.waker.clone();
         let fallback = work.clone();
         let task = std::thread::Builder::new()
-            .name("produktive-files".into())
+            .name("runtion-files".into())
             .spawn(move || {
                 for (file, bytes) in work {
                     let _ = bytes.set(read_file(&file));
@@ -454,7 +454,7 @@ impl crate::App {
             let wake = s.waker.clone();
             let work = bytes.clone();
             if let Err(e) = std::thread::Builder::new()
-                .name("produktive-cover".into())
+                .name("runtion-cover".into())
                 .spawn(move || {
                     let _ = work.set(read_file(&path));
                     if let Some(w) = wake {

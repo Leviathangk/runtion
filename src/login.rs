@@ -37,7 +37,7 @@ fn setup_help(look: &Look) -> El {
         .w_full().padding(14.).gap(10.).fill(look.wash()).radius(12.)
         .child(instructions("Create an internal connection for your workspace, then copy its API token from Configuration."))
         .child(portal)
-        .child(instructions("In Notion, open a page’s menu and choose Add connections. Select your connection to share that page with Produktive."))
+        .child(instructions("In Notion, open a page’s menu and choose Add connections. Select your connection to share that page with Runtion."))
 }
 
 fn form(c: &Connect, look: &Look) -> El {
@@ -144,7 +144,7 @@ fn form(c: &Connect, look: &Look) -> El {
         .child(
             row().key("connect-storage").w_full().center().child(
                 text(format!(
-                    "Produktive saves your secret in {}.",
+                    "Runtion saves your secret in {}.",
                     crate::secret::vault_name()
                 ))
                 .font(look.style(12., 17., 400.))
@@ -160,7 +160,7 @@ fn form(c: &Connect, look: &Look) -> El {
 
 pub fn screen(s: &App, look: &Look) -> El {
     let compact = look.window_height < 580.;
-    let title = text("Welcome to Produktive")
+    let title = text("Welcome to Runtion")
         .key("login-title")
         .role("heading")
         .level(1)

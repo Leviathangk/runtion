@@ -5,7 +5,7 @@ use std::time::Duration;
 
 fn dir() -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
-        "produktive-local-{}-{}",
+        "runtion-local-{}-{}",
         crate::tests::run_id(),
         new_id()
     ))
@@ -265,6 +265,58 @@ fn two_computers_converge_without_sharing_sqlite_files() {
 }
 
 #[test]
+fn existing_sync_library_keeps_its_pages_and_attachments_after_rename() {
+    let root = dir();
+    let (a, state) = open(&root.join("first/a.db")).unwrap();
+    let (b, _) = open(&root.join("second/b.db")).unwrap();
+    let id = new_id();
+    let file = new_id();
+    let mut note = page(&id, "Saved before the rename");
+    note.doc.url = format!("produktive://page/{id}");
+    note.doc.cover = Some(format!("produktive://attachment/{file}"));
+    let bytes: Arc<[u8]> = Arc::from(&b"cover"[..]);
+    commit_page(
+        &a,
+        &id,
+        Some(note),
+        1,
+        Files::from([(file.clone(), bytes.clone())]),
+    );
+    let link = select(&a, &root);
+    let folder = root.join("Produktive");
+    std::fs::rename(&link.folder, &folder).unwrap();
+    for (current, legacy) in [
+        (
+            "Runtion.library".to_owned(),
+            "Produktive.library".to_owned(),
+        ),
+        (
+            format!("{}.runtion", state.device),
+            format!("{}.produktive", state.device),
+        ),
+        (
+            format!("{file}.runtionmedia"),
+            format!("{file}.produktivemedia"),
+        ),
+    ] {
+        std::fs::rename(folder.join(current), folder.join(legacy)).unwrap();
+    }
+
+    let saved = select(&b, &root);
+    assert_eq!(saved.folder, folder);
+    assert_eq!(saved.library, link.library);
+    assert_eq!(get(b.file(file)).unwrap(), bytes);
+    let pages = get(b.reload()).unwrap().pages;
+    assert_eq!(
+        pages[&id].page.as_ref().unwrap().item().url,
+        format!("runtion://page/{id}")
+    );
+    assert_eq!(select(&a, &folder), saved);
+    assert!(pull(&b).unwrap().pages.is_empty());
+    assert!(!link.folder.exists());
+}
+
+#[test]
 fn conflicting_versions_create_one_copy_across_repeated_syncs() {
     let root = dir();
     let (a, _) = open(&root.join("first/a.db")).unwrap();
@@ -309,7 +361,7 @@ fn media_must_arrive_intact_before_its_page_is_visible() {
         Files::from([(attachment.clone(), payload.clone())]),
     );
     let link = select(&a, &root);
-    let media = link.folder.join(format!("{attachment}.produktivemedia"));
+    let media = link.folder.join(format!("{attachment}.runtionmedia"));
     let bytes = std::fs::read(&media).unwrap();
     std::fs::write(&media, &bytes[..19]).unwrap();
     assert!(exchange(&b, Location::Select(root.clone())).is_err());
@@ -333,7 +385,7 @@ fn a_replaced_folder_or_broken_remote_document_cannot_overwrite_the_database() {
     commit_page(&db, &id, Some(page(&id, "Keep me")), 10, Files::new());
     let link = select(&db, &root);
     let before = get(db.reload()).unwrap();
-    let doc = link.folder.join(format!("{}.produktive", state.device));
+    let doc = link.folder.join(format!("{}.runtion", state.device));
     let bytes = std::fs::read(&doc).unwrap();
     std::fs::write(&doc, b"incomplete").unwrap();
     assert!(pull(&db).is_err());
@@ -358,7 +410,7 @@ fn cancellation_does_not_create_a_sync_folder() {
         provider: Provider::Fixture,
     };
     assert!(request.exchange(&AtomicBool::new(true), |_| {}).is_err());
-    assert!(!root.join("Produktive").exists());
+    assert!(!root.join("Runtion").exists());
 }
 
 #[cfg(target_os = "macos")]

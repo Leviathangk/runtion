@@ -137,21 +137,21 @@ jobs:
           mkdir -p dist
           case "$t" in
             *windows*)
-              exe=target/$t/release/produktive.exe
-              cp "$exe" "dist/produktive-$t.exe"
-              mkdir -p "pkg/Produktive"
-              cp "$exe" README.md "pkg/Produktive/"
-              (cd pkg && 7z a -tzip "../dist/Produktive-$VERSION-$t.zip" Produktive >/dev/null)
-              (cd dist && sha256sum "produktive-$t.exe" > "produktive-$t.exe.sha256")
+              exe=target/$t/release/runtion.exe
+              cp "$exe" "dist/runtion-$t.exe"
+              mkdir -p "pkg/Runtion"
+              cp "$exe" README.md "pkg/Runtion/"
+              (cd pkg && 7z a -tzip "../dist/Runtion-$VERSION-$t.zip" Runtion >/dev/null)
+              (cd dist && sha256sum "runtion-$t.exe" > "runtion-$t.exe.sha256")
               ;;
             *)
-              bin=target/$t/release/produktive
-              cp "$bin" "dist/produktive-$t"
-              mkdir -p "pkg/produktive-$VERSION"
-              cp "$bin" README.md packaging/produktive.desktop "pkg/produktive-$VERSION/"
-              cp packaging/icon.png "pkg/produktive-$VERSION/produktive.png"
-              tar -C pkg -czf "dist/produktive-$VERSION-$t.tar.gz" "produktive-$VERSION"
-              (cd dist && sha256sum "produktive-$t" > "produktive-$t.sha256")
+              bin=target/$t/release/runtion
+              cp "$bin" "dist/runtion-$t"
+              mkdir -p "pkg/runtion-$VERSION"
+              cp "$bin" README.md packaging/runtion.desktop "pkg/runtion-$VERSION/"
+              cp packaging/icon.png "pkg/runtion-$VERSION/runtion.png"
+              tar -C pkg -czf "dist/runtion-$VERSION-$t.tar.gz" "runtion-$VERSION"
+              (cd dist && sha256sum "runtion-$t" > "runtion-$t.sha256")
               ;;
           esac
           ls -la dist
@@ -166,7 +166,7 @@ jobs:
         if: env.SKIP != 'true' && (env.PUBLISH != 'true')
         uses: actions/upload-artifact@v4
         with:
-          name: produktive-${{ matrix.target }}
+          name: runtion-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
           retention-days: 7

@@ -200,7 +200,7 @@ pub(crate) fn dialog(s: &App, look: &Look, layer: &mut Vec<El>) {
     } else if action == Exit::Discard {
         "Discard all unsent changes in this workspace and reload from Notion? Changes that already reached Notion will stay there."
     } else {
-        "Produktive couldn’t keep a local copy. Leaving now may lose changes. Keep working and retry to protect them."
+        "Runtion couldn’t keep a local copy. Leaving now may lose changes. Keep working and retry to protect them."
     };
     let stay = nu::Button::new("Keep working")
         .variant(nu::ButtonVariant::Outline)

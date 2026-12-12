@@ -15,10 +15,16 @@ use std::sync::{
     mpsc,
 };
 
-const MARKER: &str = "Produktive.library";
+const MARKER: &str = "Runtion.library";
+const LEGACY_MARKER: &str = "Produktive.library";
 const FORMAT: u32 = 1;
 const DOC_LIMIT: u64 = 128 * 1024 * 1024;
 const HEADER: usize = 32;
+
+fn legacy_library(folder: &Path) -> bool {
+    folder.join(LEGACY_MARKER).is_file()
+        || folder.join(format!(".{LEGACY_MARKER}.icloud")).is_file()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Binding {
@@ -112,7 +118,7 @@ impl Provider {
         })
     }
 
-    fn connect(self, location: &Location, cancel: &AtomicBool) -> Result<Binding> {
+    fn connect(self, location: &Location, cancel: &AtomicBool) -> Result<(Binding, &'static str)> {
         let selected = match location {
             Location::Select(folder) => folder,
             Location::Bound(link) => &link.folder,
@@ -120,11 +126,16 @@ impl Provider {
         self.validate(selected)?;
         let folder = if matches!(location, Location::Bound(_))
             || selected.join(MARKER).is_file()
-            || selected.file_name().is_some_and(|s| s == "Produktive")
+            || legacy_library(selected)
+            || selected.file_name().is_some_and(|s| s == "Runtion")
         {
             selected.clone()
+        } else if !selected.join("Runtion").try_exists().map_err(message)?
+            && legacy_library(&selected.join("Produktive"))
+        {
+            selected.join("Produktive")
         } else {
-            let folder = selected.join("Produktive");
+            let folder = selected.join("Runtion");
             active(cancel)?;
             match fs::create_dir(&folder) {
                 Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(message(e)),
@@ -133,15 +144,19 @@ impl Provider {
             folder
         };
         if !folder.is_dir() || folder.is_symlink() {
-            return Err("Choose a private folder for Produktive.".into());
+            return Err("Choose a private folder for Runtion.".into());
         }
-        let marker = folder.join(MARKER);
+        let (marker, suffix) = if legacy_library(&folder) && !folder.join(MARKER).is_file() {
+            (folder.join(LEGACY_MARKER), ".produktive")
+        } else {
+            (folder.join(MARKER), ".runtion")
+        };
         if !marker.try_exists().map_err(message)? {
             if matches!(location, Location::Bound(_))
                 || fs::read_dir(&folder).map_err(message)?.next().is_some()
             {
                 self.hydrate(&marker);
-                return Err("The Produktive folder is missing its library ID. Wait for it to download or choose an empty folder.".into());
+                return Err("The Runtion folder is missing its library ID. Wait for it to download or choose an empty folder.".into());
             }
             self.write(&marker, model::new_id().as_bytes(), cancel)?;
         }
@@ -150,7 +165,7 @@ impl Provider {
         {
             return Err("This is a different sync folder. Choose it again to connect.".into());
         }
-        Ok(Binding { folder, library })
+        Ok((Binding { folder, library }, suffix))
     }
 
     fn hydrate(self, path: &Path) {
@@ -224,7 +239,7 @@ impl Request {
         let cancel = stop.clone();
         let (tx, result) = mpsc::channel();
         std::thread::Builder::new()
-            .name("produktive-cloud".into())
+            .name("runtion-cloud".into())
             .spawn(move || {
                 let answer = self.exchange(&cancel, |link| {
                     let _ = tx.send(Ok(Event::Connected(link)));
@@ -244,14 +259,14 @@ impl Request {
     ) -> Result<Exchange> {
         active(cancel)?;
         let disk = self.provider;
-        let binding = disk.connect(&self.location, cancel)?;
+        let (binding, suffix) = disk.connect(&self.location, cancel)?;
         // The user approved this folder and its library marker is valid.
         // Retain that choice even if Drive is still fetching a document.
         if matches!(self.location, Location::Select(_)) {
             connected(binding.clone());
         }
         let folder = &binding.folder;
-        let target = folder.join(format!("{}.produktive", self.device));
+        let target = folder.join(format!("{}{suffix}", self.device));
         let mut incoming = Vec::new();
         let mut previous = None;
         let mut names = fs::read_dir(folder)
@@ -268,12 +283,12 @@ impl Request {
             if let Some(item) = name
                 .strip_prefix('.')
                 .and_then(|n| n.strip_suffix(".icloud"))
-                && item.ends_with(".produktive")
+                && item.ends_with(suffix)
             {
                 disk.hydrate(&folder.join(item));
-                return Err("A Produktive document is still downloading. Sync will retry.".into());
+                return Err("A Runtion document is still downloading. Sync will retry.".into());
             }
-            if !name.ends_with(".produktive") {
+            if !name.ends_with(suffix) {
                 continue;
             }
             let bytes = disk.read(&path, DOC_LIMIT)?;
@@ -283,7 +298,7 @@ impl Request {
                 || !valid_id(&packet.device)
             {
                 return Err(
-                    "An incompatible Produktive document was found. The local copy is safe.".into(),
+                    "An incompatible Runtion document was found. The local copy is safe.".into(),
                 );
             }
             if path == target {
@@ -306,7 +321,7 @@ impl Request {
                 if !valid_id(&id) {
                     return Err("Invalid attachment reference in a sync document.".into());
                 }
-                let path = folder.join(format!("{id}.produktivemedia"));
+                let path = folder.join(format!("{id}{suffix}media"));
                 let local: bool = block_on(
                     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM attachments WHERE id=?)")
                         .bind(&id)

@@ -126,7 +126,7 @@ pub fn doc(id: &str) -> Option<Doc> {
             "Home",
             Some("🏡"),
             vec![
-                b("h-callout", K::Callout { icon: Icon::Emoji("👋".into()), text: runs(&[("", "This is Produktive, a native client for your Notion workspace. Press "), ("c", if cfg!(target_os = "macos") { "⌘ K" } else { "Ctrl K" }), ("", " to jump to any page.")]) }),
+                b("h-callout", K::Callout { icon: Icon::Emoji("👋".into()), text: runs(&[("", "This is Runtion, a native client for your Notion workspace. Press "), ("c", if cfg!(target_os = "macos") { "⌘ K" } else { "Ctrl K" }), ("", " to jump to any page.")]) }),
                 b("h-h1", K::Heading { level: 1, text: t("This week"), toggle: false }),
                 b("h-p1", K::Paragraph(runs(&[("", "Three things matter this week: ship the "), ("b", "first build"), ("", ", write the "), ("i", "release notes"), ("", ", and "), ("s", "rewrite the renderer"), ("", " leave the renderer alone.")]))),
                 b("h-t1", K::Todo { text: t("Ship the first build"), checked: true }),
@@ -140,7 +140,7 @@ pub fn doc(id: &str) -> Option<Doc> {
                 b("h-b3", K::Bulleted(runs(&[("", "Open anything in the browser from the toolbar, or follow a "), ("https://www.notion.so", "link")]))),
                 b("h-q", K::Quote(t("Make it work, make it right, make it fast."))),
                 b("h-tg", K::Toggle(t("How sync works"))).with(vec![
-                    b("h-tg1", K::Paragraph(t("Produktive reads what the integration can see. Share a page with the integration in Notion to see it here."))),
+                    b("h-tg1", K::Paragraph(t("Runtion reads what the integration can see. Share a page with the integration in Notion to see it here."))),
                 ]),
                 b("h-code", K::Code { code: "export NOTION_TOKEN=ntn_…\ncargo run --release".into(), language: "shell".into() }),
                 b("h-div", K::Divider),

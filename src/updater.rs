@@ -4,7 +4,7 @@
 
 use sha2::{Digest, Sha256};
 
-pub const REPO: &str = "lassejlv/produktive";
+pub const REPO: &str = "lassejlv/runtion";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The release asset built for this OS and CPU, as the release workflow names it.
@@ -25,7 +25,7 @@ pub fn asset_name() -> Option<String> {
     } else {
         ""
     };
-    Some(format!("produktive-{target}{suffix}"))
+    Some(format!("runtion-{target}{suffix}"))
 }
 
 /// "v1.10.2" as (1, 10, 2). Anything after a "-" (a pre-release) is ignored.
@@ -71,7 +71,7 @@ pub(crate) fn check_at(url: &str) -> Result<Option<Release>, String> {
     };
     let mut res = agent()
         .get(url)
-        .header("User-Agent", &format!("produktive/{VERSION}"))
+        .header("User-Agent", &format!("runtion/{VERSION}"))
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|_| "Couldn't reach GitHub to check for updates.".to_owned())?;
@@ -110,7 +110,7 @@ pub(crate) fn check_at(url: &str) -> Result<Option<Release>, String> {
 fn download(url: &str) -> Result<Vec<u8>, String> {
     let mut res = agent()
         .get(url)
-        .header("User-Agent", &format!("produktive/{VERSION}"))
+        .header("User-Agent", &format!("runtion/{VERSION}"))
         .call()
         .map_err(|e| format!("The download failed: {e}"))?;
     if res.status().as_u16() >= 400 {
@@ -151,7 +151,7 @@ pub fn install(release: &Release) -> Result<(), String> {
         let bundle = exe
             .ancestors()
             .find(|p| p.extension().is_some_and(|e| e == "app"))
-            .ok_or("Produktive isn't running from its app bundle, so it can't update itself.")?;
+            .ok_or("Runtion isn't running from its app bundle, so it can't update itself.")?;
         replace_bundle(bundle, &bytes, true)
     };
     #[cfg(not(target_os = "macos"))]
@@ -162,7 +162,7 @@ pub fn install(release: &Release) -> Result<(), String> {
 #[cfg(not(target_os = "macos"))]
 fn replace_binary(exe: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     let dir = exe.parent().ok_or("The app's folder couldn't be found.")?;
-    let staged = dir.join(format!(".produktive-update-{}", std::process::id()));
+    let staged = dir.join(format!(".runtion-update-{}", std::process::id()));
     std::fs::write(&staged, bytes).map_err(|e| {
         format!("Couldn't write the update next to the app ({e}). Is its folder writable?")
     })?;
@@ -191,7 +191,7 @@ pub fn replace_bundle(bundle: &std::path::Path, zip: &[u8], verify: bool) -> Res
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let work = parent.join(format!(".produktive-update-{}-{nonce}", std::process::id()));
+    let work = parent.join(format!(".runtion-update-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&work).map_err(|e| {
         format!("Couldn't unpack the update next to the app ({e}). Is its folder writable?")
     })?;
@@ -265,12 +265,12 @@ fn swap_bundle(
     result
 }
 
-/// Whether this build updates itself: release builds, unless PRODUKTIVE_NO_UPDATE is set.
+/// Whether this build updates itself: release builds, unless RUNTION_NO_UPDATE is set.
 pub fn enabled() -> bool {
     !cfg!(debug_assertions)
         && !crate::isolated_run()
-        && std::env::var_os("PRODUKTIVE_NO_UPDATE").is_none()
         && std::env::var_os("RUNTION_NO_UPDATE").is_none()
+        && std::env::var_os("PRODUKTIVE_NO_UPDATE").is_none()
         && asset_name().is_some()
 }
 
@@ -297,7 +297,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_failed_bundle_rollback_preserves_the_original() {
-        let root = std::env::temp_dir().join(format!("produktive-rollback-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("runtion-rollback-{}", std::process::id()));
         let old = root.join("installed.app");
         let work = root.join("stage");
         std::fs::create_dir_all(&work).unwrap();
@@ -319,7 +319,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_failed_install_rolls_back_before_cleaning_staging() {
-        let root = std::env::temp_dir().join(format!("produktive-restore-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("runtion-restore-{}", std::process::id()));
         let installed = root.join("installed.app");
         let work = root.join("stage");
         std::fs::create_dir_all(&work).unwrap();
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn checksums_are_checked_against_sha256sum_lines() {
-        let sum = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824  produktive-x86_64-unknown-linux-gnu\n";
+        let sum = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824  runtion-x86_64-unknown-linux-gnu\n";
         assert!(checksum_matches(b"hello", sum));
         assert!(!checksum_matches(b"hello!", sum));
         assert!(!checksum_matches(b"hello", ""));
@@ -356,13 +356,12 @@ mod tests {
     #[test]
     fn the_whole_app_bundle_is_swapped() {
         use std::process::Command;
-        let root =
-            std::env::temp_dir().join(format!("produktive-bundle-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("runtion-bundle-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let make = |dir: &std::path::Path, version: &str| {
-            let macos = dir.join("Produktive.app/Contents/MacOS");
+            let macos = dir.join("Runtion.app/Contents/MacOS");
             std::fs::create_dir_all(&macos).unwrap();
-            std::fs::write(macos.join("produktive"), version).unwrap();
+            std::fs::write(macos.join("runtion"), version).unwrap();
         };
         make(&root.join("installed"), "old");
         make(&root.join("release"), "new");
@@ -370,17 +369,17 @@ mod tests {
         assert!(
             Command::new("/usr/bin/ditto")
                 .args(["-c", "-k", "--keepParent"])
-                .arg(root.join("release/Produktive.app"))
+                .arg(root.join("release/Runtion.app"))
                 .arg(&zip)
                 .status()
                 .unwrap()
                 .success()
         );
-        let bundle = root.join("installed/Produktive.app");
+        let bundle = root.join("installed/Runtion.app");
         replace_bundle(&bundle, &std::fs::read(&zip).unwrap(), false)
             .expect("the bundle is replaced");
         assert_eq!(
-            std::fs::read_to_string(bundle.join("Contents/MacOS/produktive")).unwrap(),
+            std::fs::read_to_string(bundle.join("Contents/MacOS/runtion")).unwrap(),
             "new"
         );
         let leftovers: Vec<_> = std::fs::read_dir(root.join("installed"))
@@ -399,6 +398,6 @@ mod tests {
     #[test]
     fn every_release_platform_has_an_asset_name() {
         let name = asset_name().expect("this platform is released");
-        assert!(name.starts_with("produktive-"));
+        assert!(name.starts_with("runtion-"));
     }
 }

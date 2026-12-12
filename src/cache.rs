@@ -12,7 +12,7 @@ fn dir() -> Option<PathBuf> {
 
 #[cfg(test)]
 fn dir() -> Option<PathBuf> {
-    Some(std::env::temp_dir().join(format!("produktive-cache-test-{}", crate::tests::run_id())))
+    Some(std::env::temp_dir().join(format!("runtion-cache-test-{}", crate::tests::run_id())))
 }
 
 /// A token's own folder, named by a hash of it, so two workspaces never mix.
@@ -180,7 +180,7 @@ impl Store {
         let (tx, rx) = std::sync::mpsc::channel();
         let folder = workspace_dir(&token)?;
         std::thread::Builder::new()
-            .name("produktive-cache".into())
+            .name("runtion-cache".into())
             .spawn(move || {
                 for op in rx {
                     match op {

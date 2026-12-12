@@ -9,7 +9,7 @@ mod sync;
 mod tests;
 
 use crate::{App, Body, Comments, Job, Parent, Sync, Tx, notion};
-pub(crate) use model::{FILE_PREFIX, LINK_PREFIX, new_id};
+pub(crate) use model::{FILE_PREFIX, LINK_PREFIX, attachment_id, new_id};
 use model::{Heads, Page, Revision, Threads};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
@@ -18,7 +18,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::{Answer, Batch, Contents, Store};
 
-pub(crate) const ID: &str = "produktive:local";
+pub(crate) const ID: &str = "runtion:local";
 const FLUSH: Duration = Duration::from_secs(5);
 
 pub(crate) struct Opening(Answer<(Store, Contents)>);
@@ -51,7 +51,7 @@ pub(crate) struct Session {
 fn path() -> Result<PathBuf, String> {
     #[cfg(test)]
     return Ok(std::env::temp_dir()
-        .join(format!("produktive-local-{}", crate::tests::run_id()))
+        .join(format!("runtion-local-{}", crate::tests::run_id()))
         .join("workspace.sqlite3"));
     #[cfg(not(test))]
     rune::dirs::AppDirs::new(crate::PREFS_ID)
@@ -155,6 +155,8 @@ impl Session {
                 }
             }
             let old = self.pages.get(id).map(Arc::as_ref);
+            let previous = old.and_then(|r| r.page.as_ref());
+            let stored_url = previous.map_or(&doc.url, |p| &p.doc.url);
             let normalized;
             let source = if let Body::Database {
                 columns,
@@ -170,7 +172,7 @@ impl Session {
                     id: id.clone(),
                     title: doc.title.clone(),
                     icon: doc.icon.clone(),
-                    url: doc.url.clone(),
+                    url: stored_url.clone(),
                     cover: doc.cover.clone(),
                     title_prop: doc.title_prop.clone(),
                     schema: Vec::new(),
@@ -187,10 +189,16 @@ impl Session {
                     },
                 };
                 &normalized
+            } else if doc.url != *stored_url {
+                normalized = crate::Doc {
+                    url: stored_url.clone(),
+                    ..doc.clone()
+                };
+                &normalized
             } else {
                 doc
             };
-            if old.and_then(|r| r.page.as_ref()).is_some_and(|p| {
+            if previous.is_some_and(|p| {
                 p.parent == item.parent && p.doc == *source && p.threads == threads
             }) {
                 continue;
@@ -258,10 +266,7 @@ impl Session {
     }
 
     fn load(&mut self, url: &str, save_as: Option<PathBuf>) {
-        if let Some(id) = url
-            .strip_prefix(FILE_PREFIX)
-            .filter(|id| model::valid_id(id))
-        {
+        if let Some(id) = attachment_id(url).filter(|id| model::valid_id(id)) {
             self.reads.push(FileRead {
                 url: url.into(),
                 save_as,
@@ -293,7 +298,7 @@ impl Session {
                 let notify = wake(s);
                 let db = self.store.path.clone();
                 match std::thread::Builder::new()
-                    .name("produktive-export".into())
+                    .name("runtion-export".into())
                     .spawn(move || {
                         let answer =
                             result.and_then(|data| store::export(&db, &path, data.as_ref()));

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Assemble Produktive.app for one target, sign it with Developer ID (hardened runtime, secure
+# Assemble Runtion.app for one target, sign it with Developer ID (hardened runtime, secure
 # timestamp), notarize and staple it, then build the signed, notarized DMG and the ZIP from the
 # stapled app. Without Apple credentials (APPLE_SIGN_IDENTITY unset) it makes an ad hoc build,
 # unless APPLE_REQUIRE_SIGNING=1.
@@ -19,16 +19,16 @@ fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-app="$work/Produktive.app"
+app="$work/Runtion.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$out"
-cp "target/$target/release/produktive" "$app/Contents/MacOS/produktive"
+cp "target/$target/release/runtion" "$app/Contents/MacOS/runtion"
 sed "s/VERSION/$version/g" packaging/Info.plist > "$app/Contents/Info.plist"
-mkdir -p "$work/Produktive.iconset"
+mkdir -p "$work/Runtion.iconset"
 for s in 16 32 128 256 512; do
-    sips -z $s $s packaging/icon.png --out "$work/Produktive.iconset/icon_${s}x${s}.png" >/dev/null
-    sips -z $((s * 2)) $((s * 2)) packaging/icon.png --out "$work/Produktive.iconset/icon_${s}x${s}@2x.png" >/dev/null
+    sips -z $s $s packaging/icon.png --out "$work/Runtion.iconset/icon_${s}x${s}.png" >/dev/null
+    sips -z $((s * 2)) $((s * 2)) packaging/icon.png --out "$work/Runtion.iconset/icon_${s}x${s}@2x.png" >/dev/null
 done
-iconutil -c icns "$work/Produktive.iconset" -o "$app/Contents/Resources/Produktive.icns"
+iconutil -c icns "$work/Runtion.iconset" -o "$app/Contents/Resources/Runtion.icns"
 
 if [[ "$identity" == - ]]; then
     echo "Signing ad hoc (no Developer ID credentials)…"
@@ -38,7 +38,7 @@ else
     args=(--force --sign "$identity" --options runtime --timestamp)
     [[ -n "${APPLE_SIGNING_KEYCHAIN:-}" ]] && args+=(--keychain "$APPLE_SIGNING_KEYCHAIN")
     echo "Signing with Developer ID for team ${APPLE_TEAM_ID}…"
-    codesign "${args[@]}" "$app/Contents/MacOS/produktive"
+    codesign "${args[@]}" "$app/Contents/MacOS/runtion"
     codesign "${args[@]}" "$app"
     details=$(codesign --display --verbose=4 "$app" 2>&1)
     [[ "$details" == *"Authority=Developer ID Application:"* && "$details" == *"TeamIdentifier=$APPLE_TEAM_ID"* &&
@@ -58,15 +58,15 @@ if [[ $notarize == 1 ]]; then
 fi
 
 # The ZIP is made from the stapled app; the updater installs this one.
-zip="$out/Produktive-$version-$target.zip"
+zip="$out/Runtion-$version-$target.zip"
 ditto -c -k --keepParent "$app" "$zip"
-cp "$zip" "$out/produktive-$target.app.zip"
+cp "$zip" "$out/runtion-$target.app.zip"
 
-dmg="$out/Produktive-$version-$target.dmg"
+dmg="$out/Runtion-$version-$target.dmg"
 mkdir -p "$work/dmg"
-ditto "$app" "$work/dmg/Produktive.app"
+ditto "$app" "$work/dmg/Runtion.app"
 ln -s /Applications "$work/dmg/Applications"
-hdiutil create -volname Produktive -srcfolder "$work/dmg" -ov -format UDZO "$dmg" >/dev/null
+hdiutil create -volname Runtion -srcfolder "$work/dmg" -ov -format UDZO "$dmg" >/dev/null
 if [[ "$identity" != - ]]; then
     codesign --force --sign "$identity" --timestamp ${APPLE_SIGNING_KEYCHAIN:+--keychain "$APPLE_SIGNING_KEYCHAIN"} "$dmg"
     codesign --verify --strict --verbose=2 "$dmg"
@@ -75,8 +75,8 @@ if [[ $notarize == 1 ]]; then
     packaging/macos-notarize.sh "$dmg"
 fi
 
-(cd "$out" && shasum -a 256 "produktive-$target.app.zip" > "produktive-$target.app.zip.sha256")
+(cd "$out" && shasum -a 256 "runtion-$target.app.zip" > "runtion-$target.app.zip.sha256")
 ls -la "$out"
-for f in "$zip" "$dmg" "$out/produktive-$target.app.zip" "$out/produktive-$target.app.zip.sha256"; do
+for f in "$zip" "$dmg" "$out/runtion-$target.app.zip" "$out/runtion-$target.app.zip.sha256"; do
     [[ -s "$f" ]] || { echo "Missing $f" >&2; exit 1; }
 done

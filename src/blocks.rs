@@ -1985,7 +1985,7 @@ fn file_row(label: &str, url: &str, kind: &str, look: &Look) -> El {
                 .color(look.faint()),
         )
         .on_press(move |s: &mut App, tx: &mut Tx| {
-            if u.starts_with(crate::local::FILE_PREFIX) {
+            if crate::local::attachment_id(&u).is_some() {
                 s.save_attachment(&u, &filename, tx);
             } else if !u.is_empty() {
                 s.follow_link(&u, tx);

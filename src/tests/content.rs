@@ -126,7 +126,7 @@ fn oversized_paste_and_oversized_file_leave_no_placeholders() {
     let original = s.current_blocks_mut().unwrap().len();
     s.paste_image(None, vec![0; 20 * 1024 * 1024 + 1]);
     assert_eq!(s.current_blocks_mut().unwrap().len(), original);
-    let path = std::env::temp_dir().join(format!("produktive-large-{}.bin", std::process::id()));
+    let path = std::env::temp_dir().join(format!("runtion-large-{}.bin", std::process::id()));
     std::fs::File::create(&path)
         .unwrap()
         .set_len(20 * 1024 * 1024 + 1)

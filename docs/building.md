@@ -1,12 +1,12 @@
 # Building from source
 
-Produktive is one Rust crate. It needs Rust 1.100.0 or newer; `rust-toolchain.toml` pins it, so [rustup](https://rustup.rs) installs the right one on first build.
+Runtion is one Rust crate. It needs Rust 1.100.0 or newer; `rust-toolchain.toml` pins it, so [rustup](https://rustup.rs) installs the right one on first build.
 
 ```sh
-git clone https://github.com/lassejlv/produktive
-cd produktive
+git clone https://github.com/lassejlv/runtion
+cd runtion
 cargo build --release
-./target/release/produktive
+./target/release/runtion
 ```
 
 The first build compiles Rune and bundled SQLite. The app uses SQLx with a dedicated SQLite connection. Rune’s `native-file-dialog` feature is required in regular builds for folder selection, attachments, covers and exports.
@@ -72,4 +72,4 @@ cargo run -- --snap out/login.png --theme light --scale 2
 cargo run -- --snap docs/images/home-dark.png --scene page --theme dark --scale 2
 ```
 
-`python3 scripts/check-scenes.py` checks signed-out startup, control bounds, accessibility labels, text scaling and toolbar hints. It replays search and verifies that the selected document is Roadmap. It requires a working graphics backend. Add `--all` for every scene, `--binary target/release/produktive` to test an optimized build or `--output out/checks` to keep the PNGs and JSON trees.
+`python3 scripts/check-scenes.py` checks signed-out startup, control bounds, accessibility labels, text scaling and toolbar hints. It replays search and verifies that the selected document is Roadmap. It requires a working graphics backend. Add `--all` for every scene, `--binary target/release/runtion` to test an optimized build or `--output out/checks` to keep the PNGs and JSON trees.

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn folder() -> PathBuf {
-    std::env::temp_dir().join(format!("produktive-local-ui-{}", crate::local::new_id()))
+    std::env::temp_dir().join(format!("runtion-local-ui-{}", crate::local::new_id()))
 }
 
 fn signed_out() -> Runtime<App> {
@@ -326,10 +326,7 @@ fn the_drive_switch_exchanges_edits_and_stops_before_the_next_session() {
         matches!(b.state.comments.get(&id),Some(Comments::Ready(v)) if v.len()==1 && v[0].text.to_plain()=="Shared comment")
     );
     assert!(export::page(b.state.current_doc().unwrap()).contains("One paragraph"));
-    for entry in std::fs::read_dir(shared.join("Produktive"))
-        .unwrap()
-        .flatten()
-    {
+    for entry in std::fs::read_dir(shared.join("Runtion")).unwrap().flatten() {
         let bytes = std::fs::read(entry.path()).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("Draft stays private"));
     }
@@ -404,11 +401,11 @@ fn a_valid_folder_stays_connected_while_media_is_downloading() {
     toggle_sync(&mut a, Some(&share));
     quit(&mut a);
     drop(a);
-    let path = std::fs::read_dir(share.join("Produktive"))
+    let path = std::fs::read_dir(share.join("Runtion"))
         .unwrap()
         .flatten()
         .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|s| s == "produktivemedia"))
+        .find(|p| p.extension().is_some_and(|s| s == "runtionmedia"))
         .unwrap();
     let waiting = root.join("downloading");
     std::fs::rename(&path, &waiting).unwrap();

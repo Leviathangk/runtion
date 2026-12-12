@@ -7,7 +7,7 @@ fn locked_page_rejects_file_drop() {
     tap(&mut rt, "page-menu-item-page-lock");
     assert!(rt.state.locked());
     let before = home_blocks(&rt).len();
-    let path = std::env::temp_dir().join(format!("produktive-audit-{}.txt", std::process::id()));
+    let path = std::env::temp_dir().join(format!("runtion-audit-{}.txt", std::process::id()));
     std::fs::write(&path, "locked").unwrap();
     let at = rt.find("doc-home").unwrap();
     rt.drop_files(vec![path.clone()], Some(at));

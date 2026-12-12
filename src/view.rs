@@ -197,7 +197,7 @@ fn kit(dark: bool) -> Kit {
     k
 }
 
-/// Notra UI's anatomy in Produktive's colours: its neutral theme, flat fills, and our panel, ink,
+/// Notra UI's anatomy in Runtion's colours: its neutral theme, flat fills, and our panel, ink,
 /// contrast and borders in place of Notra's.
 fn notra_theme(dark: bool, k: &Kit) -> notra_ui::Theme {
     let hex = |h: &str| rune::color::hex(h).expect("a valid colour");

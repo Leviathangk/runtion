@@ -1,4 +1,4 @@
-//! Produktive: a native Notion client drawn by Rune. The sidebar is the workspace's page tree, the
+//! Runtion: a native Notion client drawn by Rune. The sidebar is the workspace's page tree, the
 //! main panel a page or a database, and Ctrl/⌘ K jumps anywhere. Pages are written to in place:
 //! to-dos tick, plain text edits, new lines take Notion's Markdown shortcuts, blocks turn into
 //! other blocks or go away, and pages are made, renamed and moved to the trash. An ordered queue
@@ -234,7 +234,7 @@ impl Updates {
         let done = self.done.clone();
         let wake = self.waker.clone();
         let task = std::thread::Builder::new()
-            .name("produktive-update".into())
+            .name("runtion-update".into())
             .spawn(move || {
                 let result = match install {
                     Some(r) => match updater::install(&r) {
@@ -1195,7 +1195,7 @@ impl App {
             return;
         }
         if rendering() {
-            c.error = Some("Sign in from a regular Produktive window.".into());
+            c.error = Some("Sign in from a regular Runtion window.".into());
             return;
         }
         c.checking = true;
@@ -1203,7 +1203,7 @@ impl App {
         let (out, waker) = (std::sync::Arc::clone(&self.checked), self.waker.clone());
         let origin = self.workspace.clone();
         let task = std::thread::Builder::new()
-            .name("produktive-connect".into())
+            .name("runtion-connect".into())
             .spawn(move || {
                 let result = notion::Client::new(token.clone()).me().and_then(|me| {
                     if me.workspace_id.is_empty() {
@@ -3036,7 +3036,10 @@ impl App {
     /// A Notion link to a page we know opens here; anything else goes to the browser.
     pub fn follow_link(&mut self, url: &str, tx: &mut Tx) {
         self.menu = None;
-        if let Some(link) = url.strip_prefix(local::LINK_PREFIX) {
+        if let Some(link) = url
+            .strip_prefix(local::LINK_PREFIX)
+            .or_else(|| url.strip_prefix("produktive://page/"))
+        {
             let id = link.split('#').next().unwrap_or_default();
             if self.is_local() && self.item(id).is_some() {
                 self.go(id, tx.mods().cmd);
@@ -3045,7 +3048,7 @@ impl App {
             }
             return;
         }
-        if url.starts_with(local::FILE_PREFIX) {
+        if local::attachment_id(url).is_some() {
             self.save_attachment(url, "Attachment", tx);
             return;
         }
@@ -3124,7 +3127,7 @@ impl App {
         }
         for url in urls {
             if let Some(local) = &mut self.local
-                && url.starts_with(local::FILE_PREFIX)
+                && local::attachment_id(&url).is_some()
                 && self.image_cache.is_some()
                 && !self.images.contains_key(&url)
             {
@@ -3231,7 +3234,7 @@ impl App {
         match done {
             Done::QueueUnavailable(error) => {
                 self.say(
-                    format!("Can’t open local changes. {error} Reopen Produktive to retry."),
+                    format!("Can’t open local changes. {error} Reopen Runtion to retry."),
                     now,
                 );
             }
@@ -3824,8 +3827,8 @@ pub fn notion_page_id(url: &str) -> Option<String> {
 }
 
 fn isolated_run() -> bool {
-    std::env::var_os("PRODUKTIVE_DEMO").is_some()
-        || std::env::var_os("RUNTION_DEMO").is_some()
+    std::env::var_os("RUNTION_DEMO").is_some()
+        || std::env::var_os("PRODUKTIVE_DEMO").is_some()
         || rendering()
 }
 
@@ -3853,7 +3856,7 @@ fn setup(s: &mut App, waker: rune::Waker) {
         s.go_live(token, TokenSource::Env);
         return;
     }
-    if s.workspace.as_deref() == Some(local::ID) {
+    if matches!(s.workspace.as_deref(), Some(local::ID | "produktive:local")) {
         s.open_local();
         return;
     }
@@ -4414,11 +4417,11 @@ fn spec() -> AppSpec<App> {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new("Produktive", (1180.0, 760.0), App::launch, view::view)
+        ..AppSpec::new("Runtion", (1180.0, 760.0), App::launch, view::view)
     }
 }
 
-/// The menu bar's File, View and Go menus (macOS; Windows and Linux have Produktive's own chrome),
+/// The menu bar's File, View and Go menus (macOS; Windows and Linux have Runtion's own chrome),
 /// with the same keys the window takes.
 fn native_menus() -> Vec<rune::MenuItem<App>> {
     use rune::MenuItem as Native;
@@ -4484,14 +4487,14 @@ fn main() {
     #[cfg(not(any(debug_assertions, feature = "tooling")))]
     if rendering() {
         eprintln!(
-            "Produktive needs the tooling feature to render scenes. Build with cargo build --release --features tooling or use a debug build."
+            "Runtion needs the tooling feature to render scenes. Build with cargo build --release --features tooling or use a debug build."
         );
         std::process::exit(2);
     }
     if !rendering()
         && let Err(e) = rune::set_app_icon(include_bytes!("../packaging/icon.png").as_slice())
     {
-        eprintln!("Couldn’t load the Produktive icon. {e}");
+        eprintln!("Couldn’t load the Runtion icon. {e}");
     }
     rune::prewarm_gpu();
     let backdrop = if cfg!(target_os = "windows") {
@@ -4511,13 +4514,13 @@ fn main() {
     if let Some(f) = frame {
         spec.size = (f.w, f.h);
     }
-    let mut produktive = app(spec).maximized(frame.is_some_and(|f| f.maximized));
+    let mut runtion = app(spec).maximized(frame.is_some_and(|f| f.maximized));
     if cfg!(target_os = "macos") {
         for item in native_menus() {
-            produktive = produktive.menu_item(item);
+            runtion = runtion.menu_item(item);
         }
     }
-    produktive
+    runtion
         .chrome(chrome)
         .window_options(options)
         .window_backdrop(backdrop)

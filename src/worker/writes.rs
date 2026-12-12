@@ -88,7 +88,7 @@ impl Writer {
         let (request, work) = mpsc::channel::<(Arc<Client>, Job)>();
         let response = writer.tx.clone();
         let network = std::thread::Builder::new()
-            .name("produktive-writes".into())
+            .name("runtion-writes".into())
             .spawn(move || {
                 for (client, mut job) in work {
                     let answer = run(&client, &mut job);
@@ -123,7 +123,7 @@ impl Writer {
         };
         queue.resume(snapshot);
         let local = std::thread::Builder::new()
-            .name("produktive-outbox".into())
+            .name("runtion-outbox".into())
             .spawn(move || {
                 queue.drain(rx);
                 // Dropping the queue releases the file lock.
