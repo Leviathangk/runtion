@@ -272,6 +272,8 @@ impl App {
         self.commit_edit();
         self.commit_title();
         self.menu = None;
+        self.slash_closed = None;
+        self.mention_closed = None;
         let Some(text) = self
             .block(block)
             .filter(|b| editable(b))
@@ -318,6 +320,9 @@ impl App {
 
     /// Puts `text` in block `id`, here and in Notion.
     pub fn set_block_text(&mut self, id: &str, text: Text) {
+        if self.locked() {
+            return;
+        }
         let Some(b) = self
             .current_blocks_mut()
             .and_then(|bs| notion::find_block_mut(bs, id))
@@ -445,7 +450,10 @@ impl App {
         e.edit.set_selection(at, end);
         e.edit.insert("");
         let id = e.block.clone();
-        let empty = editor::from_edit(&e.edit).is_empty();
+        // An empty label is not an empty block. Keep loaded and folded subtrees
+        // in place and add the selected block beside them.
+        let empty = editor::from_edit(&e.edit).is_empty()
+            && self.block(&id).is_some_and(|b| !b.has_children());
         let current = self.block(&id).and_then(|b| b.kind.api_name());
         match kind {
             "page" => {
@@ -485,8 +493,15 @@ impl App {
                     let Ok(Some(paths)) = picked else {
                         return;
                     };
+                    if paths.is_empty() || s.locked() || s.block(&id).is_none() {
+                        return;
+                    }
                     s.upload_files(&paths, Some(&id), tx.clock());
-                    if empty {
+                    if empty
+                        && s.block(&id).is_some_and(|b| {
+                            !b.has_children() && b.kind.text().is_some_and(Text::is_empty)
+                        })
+                    {
                         s.delete_block(&id);
                     }
                 });
@@ -536,6 +551,9 @@ impl App {
     /// Puts `new` just before (or after) block `id`, in the same parent, here and in Notion,
     /// and returns the id it has until Notion answers.
     pub fn insert_beside(&mut self, id: &str, before: bool, new: NewBlock) -> Option<String> {
+        if self.locked() {
+            return None;
+        }
         let page = self.current.clone()?;
         let temp = self.next_temp();
         let blocks = self.current_blocks_mut()?;
@@ -686,6 +704,25 @@ impl App {
 
     /// Keys the field gets before its editor: the ones that cross from block to block.
     pub fn field_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        // Escape dismisses one occurrence, not every future trigger at that offset.
+        if let Some(editor) = &self.editing {
+            let (start, end) = editor.edit.range();
+            let removed = |(id, at): &(String, usize), trigger: u8| {
+                id != &editor.block
+                    || (start..end).contains(at)
+                    || editor.edit.text.as_bytes().get(*at) != Some(&trigger)
+            };
+            if self.slash_closed.as_ref().is_some_and(|v| removed(v, b'/')) {
+                self.slash_closed = None;
+            }
+            if self
+                .mention_closed
+                .as_ref()
+                .is_some_and(|v| removed(v, b'@'))
+            {
+                self.mention_closed = None;
+            }
+        }
         if self.slash_key(ev, tx)
             || self.mention_key(ev, tx)
             || self.format_key(ev)
@@ -882,7 +919,7 @@ impl App {
             self.turn_into(&id, "paragraph", tx.clock());
             return true;
         }
-        if !b.children.is_empty() {
+        if b.has_children() {
             return true;
         }
         let order = self.reading_order();
@@ -923,7 +960,7 @@ impl App {
         let Some(below) = order.get(i + 1) else {
             return false;
         };
-        if !editable(below) || !below.children.is_empty() {
+        if !editable(below) || below.has_children() {
             return true;
         }
         let below_id = below.id.clone();
@@ -975,7 +1012,7 @@ impl App {
         let Some(above) = block_at(blocks, &up) else {
             return;
         };
-        if !above.takes_children() {
+        if above.unloaded || !above.takes_children() {
             return;
         }
         let above_id = above.id.clone();
@@ -1037,7 +1074,7 @@ impl App {
         let text = editor::from_edit(&e.edit);
         let id = e.block.clone();
         let Some(b) = self.block(&id) else { return };
-        if !b.children.is_empty() {
+        if b.has_children() {
             return;
         }
         let Some(new) = NewBlock::like(b, text) else {
@@ -1080,6 +1117,9 @@ impl App {
 
     /// The "+" beside a block: an empty line below it, with the "/" menu open.
     pub fn add_below(&mut self, id: &str) {
+        if self.locked() {
+            return;
+        }
         self.menu = None;
         self.commit_edit();
         let Some(made) = self.insert_after(id, NewBlock::paragraph("")) else {
@@ -1089,17 +1129,6 @@ impl App {
             && let Some(e) = self.editing.as_mut()
         {
             e.edit.insert("/");
-        }
-    }
-
-    /// "Duplicate" in the block menu: a copy right below.
-    pub fn duplicate_block(&mut self, id: &str) {
-        self.menu = None;
-        self.commit_edit();
-        let Some(b) = self.block(id) else { return };
-        let text = b.kind.text().cloned().unwrap_or_default();
-        if let Some(copy) = NewBlock::like(b, text) {
-            self.insert_after(id, copy);
         }
     }
 
@@ -1164,10 +1193,18 @@ impl App {
 
     /// Moves block `id` just before or after `target`, in `target`'s parent. The API can't move
     /// a block, so it's written again there and the old one deleted; a block with blocks inside
-    /// it, or one the app can't write (an image, a code block), stays where it is.
+    /// it, or one the app can't write (an image, for example), stays where it is.
     pub fn move_block(&mut self, id: &str, target: &str, before: bool, now: f64) {
-        if id == target {
+        if self.locked() {
             return;
+        }
+        // The target may have disappeared in a refresh since the last drag
+        // event. Do not remove the source until the destination is known.
+        if id == target || self.block(target).is_none() {
+            return;
+        }
+        if self.code_edit.as_ref().is_some_and(|e| e.block == id) {
+            self.commit_code();
         }
         if self.editing.as_ref().is_some_and(|e| e.block == id) {
             self.commit_edit();
@@ -1176,7 +1213,7 @@ impl App {
             return;
         };
         let Some(b) = self.block(id) else { return };
-        if !b.children.is_empty() {
+        if b.has_children() {
             self.say(
                 "Notion can't move a block with blocks inside it. Move those first.",
                 now,
@@ -1234,18 +1271,28 @@ impl App {
     /// "Turn into": Notion can't change a block's type, so a new block of the new type takes
     /// the old one's place and the old one goes. A block being edited stays in the editor.
     pub fn turn_into(&mut self, block: &str, kind: &'static str, now: f64) {
+        if self.locked() {
+            return;
+        }
         self.menu = None;
         let Some(page) = self.current.clone() else {
             return;
         };
+        if self.code_edit.as_ref().is_some_and(|e| e.block == block) {
+            self.commit_code();
+        }
         let Some(b) = self.block(block).cloned() else {
             return;
         };
-        if !b.children.is_empty() {
+        if b.has_children() {
             self.say(
                 "Notion can't change the type of a block with blocks inside it.",
                 now,
             );
+            return;
+        }
+        if b.kind.text().is_some_and(|t| t.has_fixed_content()) {
+            self.say("Notion can't recreate this block’s contents.", now);
             return;
         }
         let editing = self.editing.as_ref().filter(|e| e.block == block);

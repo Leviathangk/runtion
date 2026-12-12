@@ -1,7 +1,7 @@
 //! A database's filters and sorts, built from its properties as Notion's Filter and Sort
 //! buttons build them, and applied to the rows here.
 
-use crate::notion::{Row, natural_key};
+use crate::notion::{Row, natural_key, parse_day, parse_number};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -104,7 +104,17 @@ impl Rule {
             }
             Op::Contains => low.contains(&v),
             Op::NotContains => !low.contains(&v),
-            Op::Is if c.kind == "date" => raw.starts_with(&v),
+            Op::Is if c.kind == "number" => {
+                matches!((parse_number(raw),parse_number(&v)),(Some(a),Some(b)) if a==b)
+            }
+            Op::Is
+                if matches!(
+                    c.kind.as_str(),
+                    "date" | "created_time" | "last_edited_time"
+                ) =>
+            {
+                parse_day(&v).is_some_and(|day| raw.get(..10).and_then(parse_day) == Some(day))
+            }
             Op::Is => low == v || raw.to_lowercase() == v,
             Op::IsNot => low != v,
             Op::Empty => empty,
@@ -112,13 +122,22 @@ impl Rule {
             Op::Checked => c.check == Some(true),
             Op::Unchecked => c.check != Some(true),
             Op::Greater | Op::Less => {
-                let (Ok(a), Ok(b)) = (raw.parse::<f64>(), v.parse::<f64>()) else {
+                let (Some(a), Some(b)) = (parse_number(raw), parse_number(&v)) else {
                     return false;
                 };
                 if self.op == Op::Greater { a > b } else { a < b }
             }
-            Op::Before => !raw.is_empty() && raw.as_str() < v.as_str(),
-            Op::After => !raw.is_empty() && raw.as_str() > v.as_str(),
+            Op::Before | Op::After => {
+                let (Some(day), Some(limit)) = (raw.get(..10).and_then(parse_day), parse_day(&v))
+                else {
+                    return false;
+                };
+                if self.op == Op::Before {
+                    day < limit
+                } else {
+                    day > limit
+                }
+            }
         }
     }
 }
@@ -136,7 +155,18 @@ pub fn apply<'a>(
     if !sorts.is_empty() {
         v.sort_by(|a, b| {
             for &(col, asc) in sorts {
-                let o = sort_key(a, col).cmp(&sort_key(b, col));
+                let o = match (a.cells.get(col), b.cells.get(col)) {
+                    (Some(x), Some(y)) if x.kind == "number" && y.kind == "number" => {
+                        let amount = |c: &crate::notion::Cell| {
+                            parse_number(if c.raw.is_empty() { &c.text } else { &c.raw })
+                        };
+                        match (amount(x), amount(y)) {
+                            (Some(x), Some(y)) => x.total_cmp(&y),
+                            (x, y) => x.is_some().cmp(&y.is_some()),
+                        }
+                    }
+                    _ => sort_key(a, col).cmp(&sort_key(b, col)),
+                };
                 if o != std::cmp::Ordering::Equal {
                     return if asc { o } else { o.reverse() };
                 }

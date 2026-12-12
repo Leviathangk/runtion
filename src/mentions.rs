@@ -83,7 +83,7 @@ impl App {
             .filter(|(name, _)| hit(name))
             .map(|(name, off)| (name.to_owned(), iso(today + off)))
             .collect();
-        if q.len() == 10 && q.as_bytes()[4] == b'-' && q.as_bytes()[7] == b'-' {
+        if crate::notion::parse_day(&q).is_some() {
             dates.insert(0, (pretty_date(&q), q.clone()));
         }
         for (name, day) in dates {

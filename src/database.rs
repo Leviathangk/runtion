@@ -6,7 +6,7 @@ use rune::{Color, Cursor, El, Tx, col, el, icon, row, spacer, text};
 use crate::App;
 use crate::blocks::{cell, database_header};
 use crate::icons;
-use crate::notion::{Body, Column, Doc, Icon as PageIcon, Row, Tint};
+use crate::notion::{Body, Column, Doc, Row, Tint};
 use crate::view::page_icon;
 use crate::view::{GUTTER, Look, READING_W};
 use crate::{MenuAt, filters, schema};
@@ -31,12 +31,28 @@ pub fn visible_rows<'a>(
     filters::apply(found, &[], sort.as_slice())
 }
 
+const MAX_TABLE_WIDTH: f32 = READING_W + 320.0;
+const GRID_GAP: f32 = 12.0;
+
+fn database_inset(look: &Look) -> f32 {
+    if look.panel_width < 620.0 {
+        24.0
+    } else {
+        GUTTER
+    }
+}
+
+pub(crate) fn content_width(look: &Look) -> f32 {
+    (look.panel_width - 2.0 * database_inset(look)).min(MAX_TABLE_WIDTH)
+}
+
 pub fn database(s: &App, d: &Doc, look: &Look, layer: &mut Vec<El>) -> El {
     let k = &look.k;
     let Body::Database {
         columns,
         rows,
         views,
+        next_cursor,
         ..
     } = &d.body
     else {
@@ -64,12 +80,22 @@ pub fn database(s: &App, d: &Doc, look: &Look, layer: &mut Vec<El>) -> El {
         &s.db.sorts,
     );
     let count = match (shown.len(), rows.len()) {
+        (n, total) if next_cursor.is_some() && n != total => format!("{n} of {total} loaded"),
+        (_, total) if next_cursor.is_some() => format!("{total} loaded"),
         (n, total) if n != total => format!("{n} of {total}"),
         (1, _) => "1 page".to_owned(),
         (n, _) => format!("{n} pages"),
     };
+    let inset = database_inset(look);
+    let available = content_width(look);
+    let layout_picker = group_column(columns).is_some() && views.is_empty();
+    let compact = available < (if layout_picker { 790.0 } else { 610.0 }) * look.scale.max(1.0);
     let filter = nu::InputGroup::new(&s.db_filter)
-        .width(260.0)
+        .width(if compact {
+            (available - 118.0).clamp(128.0, 260.0)
+        } else {
+            260.0
+        })
         .leading_icon(&icons::SEARCH)
         .placeholder("Search")
         .label("Search rows")
@@ -85,37 +111,53 @@ pub fn database(s: &App, d: &Doc, look: &Look, layer: &mut Vec<El>) -> El {
         })
         .build(&look.t)
         .key("db-filter-input");
-    let bar = row()
-        .key("db-bar")
-        .w_full()
-        .gap(10.0)
+    let layout = layout_picker.then(|| {
+        nu::SegmentedControl::new("db-layout")
+            .label("Layout")
+            .option("table", "Table")
+            .option("board", "Board")
+            .selected(if s.db.board { "board" } else { "table" })
+            .on_select(|s: &mut App, id: &str| s.db.board = id == "board")
+            .build(&look.t)
+    });
+    let search = row().gap(10.0).center_y().min_w(0.0).child(filter).child(
+        text(count)
+            .key("db-count")
+            .font(k.ty.ui)
+            .color(look.muted())
+            .truncate()
+            .shrink(),
+    );
+    let actions = row()
+        .gap(if compact { 6.0 } else { 10.0 })
         .center_y()
-        .child(filter)
-        .child(
-            text(count)
-                .key("db-count")
-                .font(k.ty.ui)
-                .color(look.muted()),
-        )
-        .child(spacer())
         .child(property_picker(s, columns, Picker::Filter, look, layer))
-        .child(property_picker(s, columns, Picker::Sort, look, layer))
-        .children(group_column(columns).filter(|_| views.is_empty()).map(|_| {
-            nu::SegmentedControl::new("db-layout")
-                .label("Layout")
-                .option("table", "Table")
-                .option("board", "Board")
-                .selected(if s.db.board { "board" } else { "table" })
-                .on_select(|s: &mut App, id: &str| s.db.board = id == "board")
-                .build(&look.t)
-        }))
-        .child(
-            nu::Button::new("New")
-                .icon(&icons::PLUS)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| s.new_page(tx))
-                .build(&look.t)
-                .key("db-new"),
-        );
+        .child(property_picker(s, columns, Picker::Sort, look, layer));
+    let new = nu::Button::new("New")
+        .icon(&icons::PLUS)
+        .disabled(s.locked())
+        .on_press_tx(|s: &mut App, tx: &mut Tx| s.new_page(tx))
+        .build(&look.t)
+        .key("db-new");
+    let bar = if compact {
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(search)
+            .children(layout)
+            .child(actions.w_full().child(spacer()).child(new))
+    } else {
+        row()
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(search)
+            .child(spacer())
+            .child(actions)
+            .children(layout)
+            .child(new)
+    }
+    .key("db-bar");
 
     col()
         .key("doc-scroll")
@@ -127,39 +169,65 @@ pub fn database(s: &App, d: &Doc, look: &Look, layer: &mut Vec<El>) -> El {
             col()
                 .key(format!("doc-{}", d.id))
                 .w_full()
-                .max_w(READING_W + 2.0 * GUTTER + 320.0)
-                .px(GUTTER)
-                .pt(40.0)
+                .max_w(MAX_TABLE_WIDTH + 2.0 * inset)
+                .px(inset)
+                .pt(if compact { 18.0 } else { 40.0 })
                 .pb(120.0)
                 .gap(14.0)
                 .child(database_header(s, d, look, layer))
-                .children((!views.is_empty()).then(|| view_tabs(s, views, view, look)))
+                .children((!views.is_empty()).then(|| view_tabs(s, views, view, look, layer)))
                 .child(bar)
-                .children(
-                    (!s.db.rules.is_empty() || !s.db.sorts.is_empty())
-                        .then(|| rules_row(s, columns, look, layer)),
-                )
-                .child(match (grouped, view.map(|v| v.layout.as_str())) {
-                    (Some(g), _) => board(s, &shown, columns, g, look),
-                    (None, Some("list")) => list(&shown, columns, &vis, look),
-                    (None, Some("gallery")) => gallery(&shown, columns, &vis, look),
-                    (None, Some("calendar")) => calendar(s, &shown, columns, view, look),
-                    _ => col()
-                        .key("db-table-scroll")
+                .children((next_cursor.is_some() && !s.view_loading).then(|| {
+                    row()
+                        .center_y()
+                        .gap(10.0)
+                        .child(
+                            nu::Button::new("Load more")
+                                .icon(&icons::CHEVRON_DOWN_CIRCLE)
+                                .variant(nu::ButtonVariant::Outline)
+                                .on_press(App::load_more)
+                                .build(&look.t)
+                                .key("load-more"),
+                        )
+                        .child(
+                            text("Filters and sorts apply to loaded rows.")
+                                .font(look.k.ty.small)
+                                .color(look.muted())
+                                .wrap()
+                                .shrink(),
+                        )
+                }))
+                .children((!s.db.rules.is_empty() || !s.db.sorts.is_empty()).then(|| {
+                    col()
                         .w_full()
-                        .child(table(s, &shown, columns, &vis, true, look, layer).children(
-                            shown.is_empty().then(|| {
-                                no_rows(
-                                    if rows.is_empty() {
-                                        "No pages yet"
-                                    } else {
-                                        "No rows match the filter"
-                                    },
-                                    look,
-                                )
-                            }),
-                        ))
-                        .scroll_x(),
+                        .child(rules_row(s, columns, look, layer))
+                        .scroll_x()
+                }))
+                .child(if s.view_loading {
+                    nu::Shimmer::new("Loading view…").build(&look.t)
+                } else {
+                    match (grouped, view.map(|v| v.layout.as_str())) {
+                        (Some(g), _) => board(s, &shown, columns, &vis, g, look),
+                        (None, Some("list")) => list(&shown, columns, &vis, look),
+                        (None, Some("gallery")) => gallery(&shown, columns, &vis, available, look),
+                        (None, Some("calendar")) => calendar(s, &shown, columns, view, look),
+                        _ => col()
+                            .key("db-table-scroll")
+                            .w_full()
+                            .child(table(s, &shown, columns, &vis, true, look, layer).children(
+                                shown.is_empty().then(|| {
+                                    no_rows(
+                                        if rows.is_empty() {
+                                            "No pages yet"
+                                        } else {
+                                            "No rows match the filter"
+                                        },
+                                        look,
+                                    )
+                                }),
+                            ))
+                            .scroll_x(),
+                    }
                 }),
         )
         .scroll(rune::ScrollSpec {
@@ -170,7 +238,10 @@ pub fn database(s: &App, d: &Doc, look: &Look, layer: &mut Vec<El>) -> El {
 /// The columns a view shows, by index: the title first, then the view's own list in its order,
 /// then any property newer than that list.
 pub fn shown_columns(columns: &[Column], view: Option<&crate::notion::View>) -> Vec<usize> {
-    match view.filter(|v| !v.shown.is_empty()) {
+    if columns.is_empty() {
+        return Vec::new();
+    }
+    match view.filter(|v| !v.shown.is_empty() || !v.hidden.is_empty()) {
         Some(v) => std::iter::once(0)
             .chain(
                 v.shown
@@ -197,15 +268,49 @@ fn table(
     look: &Look,
     layer: &mut Vec<El>,
 ) -> El {
-    // Fixed column widths, as Notion's table: the title wide, checkboxes narrow, and the table
-    // scrolls sideways when it's wider than the page.
-    let width = |i: usize| match (i, columns[i].kind.as_str()) {
-        (0, _) => 300.0,
-        (_, "checkbox") => 110.0,
-        _ => 190.0,
+    // Header and body share the same column tracks. Preserve useful minimum
+    // widths on compact screens and let the existing horizontal scroller take over.
+    let available = if schema_menus {
+        content_width(look)
+    } else {
+        look.reading_width(s.current_look().wide)
     };
-    let total: f32 = vis.iter().map(|&i| width(i)).sum();
-    let mut head = row().key("db-head").w(total + ADD_W).h(36.0);
+    let add = if schema_menus { ADD_W } else { 0.0 };
+    let weight = |i: usize| match (i, columns[i].kind.as_str()) {
+        (0, _) if !schema_menus => 360.0,
+        (0, _) => 300.0,
+        (_, "checkbox") => 132.0,
+        (_, "select" | "status") if !schema_menus => 160.0,
+        _ if !schema_menus => 200.0,
+        (_, "select" | "status" | "multi_select") => 180.0,
+        (_, "date" | "created_time" | "last_edited_time") => 184.0,
+        _ => 164.0,
+    };
+    let nominal: f32 = vis.iter().map(|&i| weight(i)).sum();
+    let minimum = 0.72 * look.scale.max(1.0);
+    let k = if nominal * minimum + add <= available {
+        (available - add) / nominal.max(1.0)
+    } else {
+        // At the initial scroll position show complete columns, even on a
+        // narrow split view. Further columns remain reachable by scrolling.
+        let mut visible = 0.0;
+        for &i in vis {
+            let next = visible + weight(i);
+            if visible > 0.0 && next * minimum > available {
+                break;
+            }
+            visible = next;
+        }
+        available / visible.max(1.0)
+    };
+    let width = |i: usize| weight(i) * k;
+    let total = nominal * k;
+    let table_width = total + add;
+    let mut head = row()
+        .key("db-head")
+        .w(table_width)
+        .h(header_height(look))
+        .border_sides([0.0, 0.0, 1.0, 0.0], look.line());
     for &i in vis {
         let c = &columns[i];
         let w = width(i);
@@ -214,17 +319,12 @@ fn table(
                 .iter()
                 .find(|(col, _)| *col == i)
                 .map(|&(_, asc)| asc);
-        let mut label = row()
-            .gap(6.0)
-            .center_y()
-            .min_w(0.0)
-            .child(icon(kind_icon(&c.kind), 14.0).color(look.faint()))
-            .child(
-                text(c.name.clone())
-                    .font(look.style(13.0, 18.0, 500.0))
-                    .color(look.muted())
-                    .truncate(),
-            );
+        let mut label = row().gap(6.0).center_y().min_w(0.0).child(
+            text(c.name.clone())
+                .font(look.style(13.0, 18.0, 500.0))
+                .color(look.muted())
+                .truncate(),
+        );
         if let Some(asc) = sorted {
             label = label.child(
                 icon(
@@ -246,7 +346,6 @@ fn table(
             .h_full()
             .px(12.0)
             .center_y()
-            .border_sides([0.0, 0.0, 1.0, 0.0], look.line())
             .child(label);
         if !schema_menus {
             head = head.child(cell);
@@ -274,16 +373,17 @@ fn table(
     if schema_menus {
         head = head.child(add_property_menu(s, look, layer));
     }
-    let mut table = col().key("db-rows").w(total + ADD_W).child(head);
+    let mut table = col().key("db-rows").w(table_width).child(head);
+    let locked = s.locked();
     for r in shown {
+        let read_only = locked || s.read_only(&r.id);
         let id = r.id.clone();
         let mut line = row()
             .key(format!("row-{}", r.id))
             .w(total)
-            .h(40.0)
+            .h((28.0 * look.scale + 12.0).max(40.0))
             .center_y()
             .hover_group()
-            .border_sides([0.0, 0.0, 1.0, 0.0], look.line())
             .hover_fill(look.wash())
             .cursor(Cursor::Pointer)
             .role("link")
@@ -300,10 +400,10 @@ fn table(
                 } else {
                     r.title.clone()
                 };
-                let mut name = row().w_full().gap(8.0).center_y().min_w(0.0);
-                if let PageIcon::Emoji(e) = &r.icon {
-                    name = name.child(text(e.clone()).font(look.style(14.0, 20.0, 400.0)));
-                }
+                let name = row().w_full().gap(8.0).center_y().min_w(0.0).children(
+                    (r.icon != crate::notion::Icon::None)
+                        .then(|| page_icon(&r.icon, crate::notion::Kind::Page, 16.0, look)),
+                );
                 let pid = r.id.clone();
                 name.child(
                     text(title)
@@ -320,8 +420,8 @@ fn table(
                 .child(
                     row()
                         .key("peek")
-                        .h(22.0)
-                        .px(6.0)
+                        .h(24.0)
+                        .px(4.0)
                         .gap(4.0)
                         .center_y()
                         .radius(5.0)
@@ -332,15 +432,22 @@ fn table(
                         .cursor(Cursor::Pointer)
                         .role("button")
                         .label("Open in side peek")
-                        .child(icon(&icons::SIDEBAR_RIGHT, 12.0).color(look.muted()))
-                        .child(
-                            text("Open")
-                                .font(look.style(11.0, 14.0, 500.0))
-                                .color(look.muted()),
+                        .child(icon(&icons::SIDEBAR_RIGHT, 16.0).color(look.icon()))
+                        .children(
+                            (width(0) >= 360.0 * look.scale && r.title.chars().count() < 30).then(
+                                || {
+                                    text("Open")
+                                        .font(look.style(11.0, 14.0, 500.0))
+                                        .color(look.muted())
+                                },
+                            ),
                         )
                         .on_press(move |s: &mut App| s.open_peek(&pid)),
                 )
+            } else if read_only {
+                r.cells.get(i).map_or_else(el, |value| cell(value, look))
             } else if columns[i].kind == "checkbox" {
+                let column = columns[i].clone();
                 let (rid, on) = (
                     r.id.clone(),
                     r.cells.get(i).and_then(|c| c.check).unwrap_or(false),
@@ -348,6 +455,7 @@ fn table(
                 row()
                     .key("tick")
                     .size(28.0, 28.0)
+                    .ml(-6.0)
                     .radius(8.0)
                     .center()
                     .hover_fill(look.wash())
@@ -361,7 +469,15 @@ fn table(
                         },
                         look,
                     ))
-                    .on_press(move |s: &mut App, tx: &mut Tx| s.toggle_cell(&rid, i, tx.clock()))
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        // This inline table can differ from a row's full database.
+                        s.set_row_prop(
+                            &rid,
+                            &column,
+                            crate::notion::PropValue::Check(!on),
+                            tx.clock(),
+                        );
+                    })
             } else if columns[i].editable() {
                 let empty = crate::notion::Cell::default();
                 let value = r.cells.get(i).unwrap_or(&empty);
@@ -393,7 +509,12 @@ fn table(
                     .child(content),
             );
         }
-        table = table.child(line);
+        table = table.child(
+            row()
+                .w_full()
+                .border_sides([0.0, 0.0, 1.0, 0.0], look.line())
+                .child(line),
+        );
     }
     table
 }
@@ -408,12 +529,16 @@ pub fn inline(s: &App, d: &Doc, look: &Look, layer: &mut Vec<El>) -> El {
         columns,
         rows,
         views,
+        result_view,
         ..
     } = &d.body
     else {
         return el();
     };
-    let view = views.first();
+    let view = result_view
+        .as_ref()
+        .and_then(|id| views.iter().find(|v| &v.id == id))
+        .or_else(|| views.first());
     let vis = shown_columns(columns, view);
     let shown: Vec<&Row> = rows.iter().take(INLINE_ROWS).collect();
     let title = if d.title.trim().is_empty() {
@@ -465,7 +590,13 @@ pub fn inline(s: &App, d: &Doc, look: &Look, layer: &mut Vec<El>) -> El {
         }));
     let body = match view.map(|v| v.layout.as_str()) {
         Some("list") => list(&shown, columns, &vis, look),
-        Some("gallery") => gallery(&shown, columns, &vis, look),
+        Some("gallery") => gallery(
+            &shown,
+            columns,
+            &vis,
+            look.reading_width(s.current_look().wide),
+            look,
+        ),
         _ => col()
             .key("inline-scroll")
             .w_full()
@@ -506,12 +637,27 @@ fn no_rows(msg: &str, look: &Look) -> El {
 /// The width of the table's last column, the header's + for a new property.
 const ADD_W: f32 = 44.0;
 
+fn header_height(look: &Look) -> f32 {
+    (20.0 * look.scale + 14.0).max(36.0)
+}
+
 /// A column header's menu: its name to change, sorting and filtering by it, its type, and
 /// deleting it. The title can't change type or go.
 fn column_menu(s: &App, i: usize, c: &Column, trigger: El, look: &Look, layer: &mut Vec<El>) -> El {
+    crate::ui::Pop::new(format!("col-menu-{i}"), s.menu == Some(MenuAt::Column(i))).build(
+        &look.t,
+        trigger,
+        || column_actions(s, i, c, look),
+        |s: &mut App| s.close_column(),
+        layer,
+    )
+}
+
+fn column_actions(s: &App, i: usize, c: &Column, look: &Look) -> El {
     let t = &look.t;
     let name = row().w_full().px(4.0).pt(2.0).pb(4.0).child(
-        nu::Input::new(&s.col_name)
+        nu::InputGroup::new(&s.col_name)
+            .leading_icon(kind_icon(&c.kind))
             .size(nu::InputSize::Sm)
             .placeholder("Property name")
             .label("Property name")
@@ -598,13 +744,7 @@ fn column_menu(s: &App, i: usize, c: &Column, trigger: El, look: &Look, layer: &
                 .on_press(move |s: &mut App| s.ask_delete_column(i)),
         );
     }
-    crate::ui::Pop::new(format!("col-menu-{i}"), s.menu == Some(MenuAt::Column(i))).build(
-        t,
-        trigger,
-        list,
-        |s: &mut App| s.close_column(),
-        layer,
-    )
+    list
 }
 
 /// The header's +: the types a new property can have.
@@ -614,13 +754,13 @@ fn add_property_menu(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
         .key("db-col-add")
         .w(ADD_W)
         .shrink_by(0.0)
-        .h_full()
+        .h(header_height(look))
         .center()
         .cursor(Cursor::Pointer)
         .role("button")
         .label("New property")
         .hover_fill(look.wash())
-        .child(icon(&icons::PLUS, 16.0).color(look.muted()))
+        .child(icon(&icons::COLUMN_ADD, 18.0).color(look.icon()))
         .on_press(move |s: &mut App| {
             s.menu = if open {
                 None
@@ -646,7 +786,7 @@ fn add_property_menu(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| s.add_property(kind, tx)),
         );
     }
-    menu.build(&look.t, layer)
+    crate::ui::dropdown(menu, look, layer)
 }
 
 /// A property type's mark, as Notion shows it beside property names.
@@ -665,6 +805,8 @@ pub fn kind_icon(kind: &str) -> &'static rune::Icon {
         "email" => &icons::MAIL,
         "phone_number" => &icons::PHONE,
         "files" => &icons::PAPERCLIP,
+        "relation" => &icons::DATABASE,
+        "formula" | "rollup" => &icons::SIGMA,
         _ => &icons::ALIGN_LEFT,
     }
 }
@@ -736,7 +878,7 @@ fn property_picker(
                 }),
         );
     }
-    menu.build(&look.t, layer)
+    crate::ui::dropdown(menu, look, layer)
 }
 
 /// A filter as its pill reads: "Status: Done", "Due is before 2027-01-01", "Shipped".
@@ -786,7 +928,7 @@ fn rule_pill(key: String, label: String, active: bool, look: &Look) -> El {
 
 /// The filters and sorts in force, under the bar: a pill for each, and Reset.
 fn rules_row(s: &App, columns: &[Column], look: &Look, layer: &mut Vec<El>) -> El {
-    let mut line = row().key("db-rules").w_full().gap(6.0).center_y();
+    let mut line = row().key("db-rules").gap(6.0).center_y();
     for (i, &(c, asc)) in s.db.sorts.iter().enumerate() {
         let Some(column) = columns.get(c) else {
             continue;
@@ -852,22 +994,22 @@ fn rules_row(s: &App, columns: &[Column], look: &Look, layer: &mut Vec<El>) -> E
                 tx.focus("rule-value", false);
             }
         });
-        line = line.child(
-            crate::ui::Pop::new(format!("rule-pop-{i}"), open).build(
-                &look.t,
-                pill,
+        line = line.child(crate::ui::Pop::new(format!("rule-pop-{i}"), open).build(
+            &look.t,
+            pill,
+            || {
                 crate::ui::list()
                     .w(280.0)
-                    .child(rule_editor(s, i, rule, column, look)),
-                |s: &mut App| s.close_filter(),
-                layer,
-            ),
-        );
+                    .child(rule_editor(s, i, rule, column, look))
+            },
+            |s: &mut App| s.close_filter(),
+            layer,
+        ));
     }
     line.child(
         row()
             .key("db-rules-reset")
-            .h(26.0)
+            .h((20.0 * look.scale + 6.0).max(26.0))
             .px(8.0)
             .radius(13.0)
             .center_y()
@@ -875,6 +1017,12 @@ fn rules_row(s: &App, columns: &[Column], look: &Look, layer: &mut Vec<El>) -> E
             .cursor(Cursor::Pointer)
             .role("button")
             .label("Reset filters and sorts")
+            .gap(4.0)
+            .child(
+                icon(&icons::FILTER_X, 14.0)
+                    .color(look.icon())
+                    .a11y_hidden(),
+            )
             .child(
                 text("Reset")
                     .font(look.style(13.0, 18.0, 500.0))
@@ -1024,7 +1172,10 @@ fn list(rows: &[&Row], _columns: &[crate::notion::Column], vis: &[usize], look: 
             .role("link")
             .label(row_title(r))
             .on_press(move |s: &mut App| s.open_row(&id))
-            .child(page_icon(&r.icon, crate::notion::Kind::Page, 18.0, look))
+            .children(
+                (r.icon != crate::notion::Icon::None)
+                    .then(|| page_icon(&r.icon, crate::notion::Kind::Page, 18.0, look)),
+            )
             .child(
                 text(row_title(r))
                     .font(look.style(14.0, 20.0, 500.0))
@@ -1041,11 +1192,44 @@ fn list(rows: &[&Row], _columns: &[crate::notion::Column], vis: &[usize], look: 
     out
 }
 
+/// Cards show the content as text. A checked field uses its property name.
+fn card_value(value: &crate::notion::Cell, column: &Column, look: &Look) -> Option<El> {
+    if value.check == Some(false) || (value.check.is_none() && value.text.trim().is_empty()) {
+        return None;
+    }
+    let line = row()
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .gap(6.0)
+        .min_h(18.0 * look.scale);
+    if value.tint.is_some() && value.check.is_none() {
+        return Some(line.child(cell(value, look)));
+    }
+    let label = if value.check == Some(true) {
+        &column.name
+    } else {
+        &value.text
+    };
+    Some(
+        line.child(
+            text(label.clone())
+                .font(look.style(13.0, 18.0, 400.0))
+                .color(look.muted())
+                .truncate()
+                .min_w(0.0)
+                .shrink(),
+        ),
+    )
+}
+
 /// The gallery layout: a card per row, its icon over a preview, its title and values.
-fn gallery(rows: &[&Row], _columns: &[crate::notion::Column], vis: &[usize], look: &Look) -> El {
-    let mut grid = col().key("db-gallery").w_full().gap(14.0);
-    for chunk in rows.chunks(3) {
-        let mut line = row().w_full().gap(14.0);
+fn gallery(rows: &[&Row], columns: &[Column], vis: &[usize], available: f32, look: &Look) -> El {
+    let min_card = 192.0 * look.scale.clamp(1.0, 1.25);
+    let cols = (((available + GRID_GAP) / (min_card + GRID_GAP)).floor() as usize).clamp(1, 4);
+    let mut grid = col().key("db-gallery").w_full().gap(GRID_GAP);
+    for chunk in rows.chunks(cols) {
+        let mut line = row().w_full().gap(GRID_GAP).items_stretch();
         for r in chunk {
             let id = r.id.clone();
             let mut card = col()
@@ -1061,42 +1245,38 @@ fn gallery(rows: &[&Row], _columns: &[crate::notion::Column], vis: &[usize], loo
                 .role("link")
                 .label(row_title(r))
                 .on_press(move |s: &mut App| s.open_row(&id))
-                .child(
+                .children((r.icon != crate::notion::Icon::None).then(|| {
                     row()
                         .w_full()
-                        .h(120.0)
+                        .h(if available < 520.0 { 76.0 } else { 108.0 })
                         .center()
                         .fill(look.wash())
-                        .child(page_icon(&r.icon, crate::notion::Kind::Page, 36.0, look)),
-                );
+                        .child(page_icon(&r.icon, crate::notion::Kind::Page, 36.0, look))
+                }));
             let mut body = col().w_full().padding(12.0).gap(6.0).child(
                 text(row_title(r))
                     .font(look.style(14.0, 20.0, 500.0))
                     .color(look.text())
                     .truncate(),
             );
-            for c in row_values(r, vis) {
-                body = body.child(row().min_w(0.0).child(cell(c, look)));
+            for &i in vis.iter().filter(|&&i| i != 0) {
+                if let Some(value) = r
+                    .cells
+                    .get(i)
+                    .and_then(|c| card_value(c, &columns[i], look))
+                {
+                    body = body.child(value);
+                }
             }
             card = card.child(body);
             line = line.child(card);
         }
-        for _ in chunk.len()..3 {
+        for _ in chunk.len()..cols {
             line = line.child(el().grow(1.0));
         }
         grid = grid.child(line);
     }
     grid
-}
-
-/// Days in a month of the Gregorian calendar.
-fn days_in(year: i32, month: u32) -> u32 {
-    match month {
-        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
 }
 
 /// The weekday of a date, Monday 0 to Sunday 6.
@@ -1144,23 +1324,24 @@ fn calendar(
     };
     let date_of = |r: &Row| -> Option<(i32, u32, u32)> {
         let raw = &r.cells.get(dc)?.raw;
-        let mut parts = raw.get(..10)?.split('-');
-        Some((
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-            parts.next()?.parse().ok()?,
-        ))
+        crate::notion::parse_day(raw.get(..10)?)
     };
-    let (year, month) = s.db.month.unwrap_or_else(|| {
-        rows.iter()
-            .filter_map(|r| date_of(r))
-            .min()
-            .map_or_else(crate::style::this_month, |(y, m, _)| (y, m))
-    });
+    let (year, month) =
+        s.db.month
+            .filter(|(y, m)| (1..=9999).contains(y) && (1..=12).contains(m))
+            .unwrap_or_else(|| {
+                rows.iter()
+                    .filter_map(|r| date_of(r))
+                    .min()
+                    .map_or_else(crate::style::this_month, |(y, m, _)| (y, m))
+            });
     let step = |dy: i32| {
         move |s: &mut App| {
             let (y, m) = (year, month as i32 - 1 + dy);
-            s.db.month = Some((y + m.div_euclid(12), (m.rem_euclid(12) + 1) as u32));
+            let year = y + m.div_euclid(12);
+            if (1..=9999).contains(&year) {
+                s.db.month = Some((year, (m.rem_euclid(12) + 1) as u32));
+            }
         }
     };
     let arrow = |key: &str, glyph: &'static rune::Icon, label: &str| {
@@ -1188,19 +1369,26 @@ fn calendar(
         .child(spacer())
         .child(arrow("cal-prev", &icons::CHEVRON_LEFT, "Previous month").on_press(step(-1)))
         .child(arrow("cal-next", &icons::CHEVRON_RIGHT, "Next month").on_press(step(1)));
-    let mut days = row().w_full();
-    for name in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] {
+    let mut days = row().key("calendar-weekdays").w_full();
+    for (i, name) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        .into_iter()
+        .enumerate()
+    {
         days = days.child(
-            text(name)
-                .font(look.style(12.0, 16.0, 500.0))
-                .color(look.faint())
+            row()
+                .key(format!("weekday-{i}"))
                 .grow(1.0)
-                .px(6.0)
-                .pb(6.0),
+                .min_w(0.0)
+                .px(8.0)
+                .child(
+                    text(name)
+                        .font(look.style(12.0, 16.0, 500.0))
+                        .color(look.muted()),
+                ),
         );
     }
     let lead = weekday(year, month, 1);
-    let n = days_in(year, month);
+    let n = crate::notion::days_in(year, month);
     let weeks = (lead + n).div_ceil(7);
     let mut grid = col()
         .key("db-calendar")
@@ -1264,65 +1452,121 @@ fn calendar(
     col().w_full().gap(10.0).child(head).child(days).child(grid)
 }
 
-/// The database's saved views as tabs, each with its layout's icon; the open one underlined.
+fn view_icon(layout: &str) -> &'static rune::Icon {
+    match layout {
+        "board" => &icons::KANBAN,
+        "list" => &icons::LIST,
+        "gallery" => &icons::LAYOUT_GRID,
+        "calendar" => &icons::CALENDAR,
+        "map" => &icons::MAP,
+        "timeline" => &icons::CLOCK,
+        _ => &icons::TABLE,
+    }
+}
+
+/// Keep the active tab visible, including when a view near the end of the
+/// list is opened on a narrow screen. The overflow picker lists every view.
 fn view_tabs(
     s: &App,
     views: &[crate::notion::View],
     open: Option<&crate::notion::View>,
     look: &Look,
+    layer: &mut Vec<El>,
 ) -> El {
     let k = &look.k;
-    let mut tabs = row()
-        .key("db-views")
-        .min_w(0.0)
-        .gap(2.0)
-        .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], look.line());
-    for v in views {
-        let active = open.is_some_and(|o| o.id == v.id);
-        let glyph = match v.layout.as_str() {
-            "board" => &icons::KANBAN,
-            "list" => &icons::LIST,
-            "gallery" => &icons::LAYOUT_GRID,
-            "calendar" => &icons::CALENDAR,
-            _ => &icons::TABLE,
+    let available = content_width(look) - if s.view_loading { 24.0 } else { 0.0 };
+    let slot = 112.0 * look.scale.max(1.0);
+    let overflow = views.len() as f32 * slot > available || s.menu == Some(MenuAt::Views);
+    let room = available - if overflow { 40.0 } else { 0.0 };
+    let count = ((room / slot) as usize).max(1).min(views.len());
+    let label_width = (room / count as f32 - 42.0).clamp(48.0, 180.0);
+    let selected = views
+        .iter()
+        .position(|v| open.is_some_and(|o| o.id == v.id))
+        .unwrap_or_default();
+    let mut tabs = row().key("db-views").w_full().gap(4.0).center_y();
+    for index in 0..count {
+        let i = if index + 1 == count && selected >= count {
+            selected
+        } else {
+            index
         };
+        let v = &views[i];
+        let active = i == selected;
         let id = v.id.clone();
-        tabs = tabs.child(
-            row()
-                .key(format!("view-{}", v.id))
-                .h(34.0)
-                .px(8.0)
-                .gap(6.0)
-                .center_y()
-                .border_sides(
-                    [0.0, 0.0, 2.0, 0.0],
-                    if active {
-                        look.text()
-                    } else {
-                        rune::Color::TRANSPARENT
-                    },
-                )
-                .hover_fill(look.wash())
-                .cursor(Cursor::Pointer)
-                .role("tab")
-                .label(v.name.clone())
-                .focus_selected(active)
-                .child(icon(glyph, 14.0).color(if active { look.text() } else { look.muted() }))
-                .child(
-                    text(v.name.clone())
-                        .font(if active { k.ty.ui_medium } else { k.ty.ui })
-                        .color(if active { look.text() } else { look.muted() })
-                        .truncate()
-                        .max_w(180.0),
-                )
-                .on_press(move |s: &mut App| s.select_view(&id)),
-        );
+        let ink = if active { look.text() } else { look.muted() };
+        let tab = row()
+            .key(format!("view-{id}"))
+            .h((20.0 * look.scale + 14.0).max(36.0))
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .border_sides(
+                [0.0, 0.0, 2.0, 0.0],
+                if active {
+                    look.text()
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .hover_fill(look.wash())
+            .cursor(Cursor::Pointer)
+            .role("tab")
+            .label(v.name.clone())
+            .focus_selected(active)
+            .child(
+                icon(view_icon(&v.layout), 16.0)
+                    .color(if active { look.text() } else { look.icon() })
+                    .a11y_hidden(),
+            )
+            .child(
+                text(v.name.clone())
+                    .font(if active { k.ty.ui_medium } else { k.ty.ui })
+                    .color(ink)
+                    .truncate()
+                    .min_w(0.0)
+                    .max_w(label_width),
+            )
+            .on_press(move |s: &mut App| s.select_view(&id));
+        tabs = tabs.child(tab);
     }
     if s.view_loading {
         tabs = tabs.child(nu::AgentSpinner::new().size(12.0).build(&look.t).ml(6.0));
     }
-    col().key("db-views-scroll").w_full().child(tabs).scroll_x()
+    if overflow {
+        let showing = s.menu == Some(MenuAt::Views);
+        let trigger = nu::Button::icon_only(&icons::CHEVRON_DOWN, "All views")
+            .variant(nu::ButtonVariant::GhostMuted)
+            .on_press(move |s: &mut App| s.menu = (!showing).then_some(MenuAt::Views))
+            .build(&look.t)
+            .key("views-more");
+        let mut menu = nu::DropdownMenu::new("views-overflow")
+            .label("All views")
+            .trigger(trigger)
+            .open(showing)
+            .placement(nu::Placement::BottomEnd)
+            .width(260.0)
+            .on_close(|s: &mut App| s.menu = None);
+        if showing {
+            for (i, v) in views.iter().enumerate() {
+                let id = v.id.clone();
+                menu = menu.item(
+                    nu::DropdownMenuItem::new(id.clone(), v.name.clone())
+                        .icon(view_icon(&v.layout))
+                        .radio(i == selected)
+                        .on_select(move |s: &mut App| s.select_view(&id)),
+                );
+            }
+        }
+        tabs = tabs
+            .child(spacer())
+            .child(crate::ui::dropdown(menu, look, layer));
+    }
+    col()
+        .key("db-views-scroll")
+        .w_full()
+        .border_sides([0.0, 0.0, 1.0, 0.0], look.line())
+        .child(tabs)
 }
 
 /// The column a board groups by: the first status column, else the first select.
@@ -1335,7 +1579,14 @@ pub fn group_column(columns: &[crate::notion::Column]) -> Option<usize> {
 
 /// The rows as cards in one lane per choice of the grouping column, in Notion's order, with a
 /// lane for rows that have none.
-fn board(s: &App, rows: &[&Row], columns: &[crate::notion::Column], g: usize, look: &Look) -> El {
+fn board(
+    s: &App,
+    rows: &[&Row],
+    columns: &[crate::notion::Column],
+    vis: &[usize],
+    g: usize,
+    look: &Look,
+) -> El {
     let col_def = &columns[g];
     let mut lanes: Vec<(String, Option<crate::notion::Tint>)> = col_def.options.clone();
     for r in rows {
@@ -1344,8 +1595,24 @@ fn board(s: &App, rows: &[&Row], columns: &[crate::notion::Column], g: usize, lo
             lanes.push((v, r.cells.get(g).and_then(|c| c.tint)));
         }
     }
-    lanes.push((String::new(), None));
-    let mut out = row().key("db-board").w_full().gap(12.0).items_start();
+    if rows
+        .iter()
+        .any(|r| r.cells.get(g).is_none_or(|c| c.text.is_empty()))
+    {
+        lanes.push((String::new(), None));
+    }
+    let track = content_width(look) + GRID_GAP;
+    let min_lane = 186.0 * look.scale.clamp(1.0, 1.25);
+    let slots = (track / (min_lane + GRID_GAP))
+        .floor()
+        .clamp(1.0, lanes.len().clamp(1, 4) as f32);
+    let width = track / slots - GRID_GAP;
+    let lane_width = if slots < lanes.len() as f32 {
+        width
+    } else {
+        width.min(384.0)
+    };
+    let mut out = row().key("db-board").w_full().gap(GRID_GAP).items_stretch();
     for (name, tint) in lanes {
         let cards: Vec<&&Row> = rows
             .iter()
@@ -1370,11 +1637,11 @@ fn board(s: &App, rows: &[&Row], columns: &[crate::notion::Column], g: usize, lo
             .is_some_and(|d| d.moved && d.over.as_deref() == Some(name.as_str()));
         let mut lane = col()
             .key(format!("lane-{name}"))
-            .w(260.0)
+            .w(lane_width)
             .shrink_by(0.0)
             .gap(8.0)
             .padding(8.0)
-            .radius(14.0)
+            .radius(12.0)
             .continuous_corners()
             .fill(look.wash())
             .border(
@@ -1418,7 +1685,7 @@ fn board(s: &App, rows: &[&Row], columns: &[crate::notion::Column], g: usize, lo
                 .gap(8.0)
                 .radius(10.0)
                 .continuous_corners()
-                .fill(look.fg(if look.dark { 0.06 } else { 0.0 }))
+                .fill(look.k.c.bg_base)
                 .border(1.0, look.line())
                 .hover_fill(look.selected())
                 .opacity(if lifted { 0.45 } else { 1.0 })
@@ -1434,15 +1701,16 @@ fn board(s: &App, rows: &[&Row], columns: &[crate::notion::Column], g: usize, lo
                         .color(look.text())
                         .wrap(),
                 );
-            for (i, c) in r.cells.iter().enumerate() {
-                if i == 0
-                    || i == g
-                    || c.check == Some(false)
-                    || (c.check.is_none() && c.text.trim().is_empty())
-                {
+            for &i in vis {
+                let Some(c) = r.cells.get(i) else {
                     continue;
+                };
+                if i != 0
+                    && i != g
+                    && let Some(value) = card_value(c, &columns[i], look)
+                {
+                    card = card.child(value);
                 }
-                card = card.child(row().min_w(0.0).child(cell(c, look)));
             }
             lane = lane.child(card);
         }
@@ -1450,7 +1718,7 @@ fn board(s: &App, rows: &[&Row], columns: &[crate::notion::Column], g: usize, lo
             col_def.name.clone(),
             (!name.is_empty()).then(|| name.clone()),
         );
-        lane = lane.child(
+        lane = lane.child(spacer()).child(
             row()
                 .key("lane-new")
                 .w_full()

@@ -2,7 +2,41 @@
 //! (headings, lists, to-dos, quotes, dividers, code fences, and bold, italic, code, strikethrough
 //! and links inside a line).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+/// A drop reserves its position on the ordered writer before any file IO.
+/// The reader, preview, and retries share a single immutable buffer.
+pub(crate) type UploadBytes = Arc<OnceLock<Result<Arc<[u8]>, String>>>;
+
+pub(crate) struct ReadingFile {
+    temp: String,
+    name: String,
+    image: bool,
+    cover_page: Option<String>,
+    bytes: UploadBytes,
+}
+
+fn read_file(path: &Path) -> Result<Arc<[u8]>, String> {
+    use std::io::Read;
+    let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("Choose a regular file.".into());
+    }
+    if metadata.len() > MAX_UPLOAD {
+        return Err(TOO_LARGE.into());
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    std::fs::File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(MAX_UPLOAD + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_UPLOAD {
+        return Err(TOO_LARGE.into());
+    }
+    Ok(bytes.into())
+}
 
 use crate::notion::{NewBlock, Run, Text};
 
@@ -177,7 +211,14 @@ impl crate::App {
     /// caret and the last taking the text after it; an image is uploaded into an image block
     /// below. False leaves the paste to the editor.
     pub fn paste_into_block(&mut self, content: &rune::ClipboardContent) -> bool {
+        if self.locked() {
+            return true;
+        }
         if let Some(img) = content.image() {
+            if img.png().len() as u64 > MAX_UPLOAD {
+                self.say(TOO_LARGE, self.now);
+                return true;
+            }
             if let Some(id) = self.editing.as_ref().map(|e| e.block.clone()) {
                 self.commit_edit();
                 self.paste_image(Some(&id), img.png().to_vec());
@@ -202,7 +243,12 @@ impl crate::App {
         let id = e.block.clone();
         let mut last_id = id.clone();
         let mut caret = 0;
-        if head.is_empty() {
+        let keep_parent = head.is_empty()
+            && tail.is_empty()
+            && self
+                .block(&id)
+                .is_some_and(crate::notion::Block::has_children);
+        if head.is_empty() && !keep_parent {
             let mut prev: Option<String> = None;
             for b in blocks {
                 caret = b.text.to_plain().len();
@@ -219,6 +265,15 @@ impl crate::App {
                 self.set_block_text(&id, tail);
             }
         } else {
+            // Code fences and dividers must remain independent blocks. Keep
+            // surrounding rich text in paragraphs on the appropriate side.
+            let structural = |b: &NewBlock| matches!(b.kind, "code" | "divider");
+            if blocks.first().is_some_and(structural) {
+                blocks.insert(0, NewBlock::paragraph(""));
+            }
+            if !tail.is_empty() && blocks.last().is_some_and(structural) {
+                blocks.push(NewBlock::paragraph(""));
+            }
             let first = blocks.remove(0);
             let mut joined = head;
             for r in first.text.0 {
@@ -252,7 +307,14 @@ impl crate::App {
 
     /// A paste into the page's new line: several lines, or an image, go in as blocks at once.
     pub fn paste_into_draft(&mut self, content: &rune::ClipboardContent) -> bool {
+        if self.locked() {
+            return true;
+        }
         if let Some(img) = content.image() {
+            if img.png().len() as u64 > MAX_UPLOAD {
+                self.say(TOO_LARGE, self.now);
+                return true;
+            }
             let after = self.draft_after.clone();
             self.paste_image(after.as_deref(), img.png().to_vec());
             return true;
@@ -261,16 +323,27 @@ impl crate::App {
         if text.trim_end().lines().count() < 2 {
             return false;
         }
-        let blocks = blocks_from(text);
+        let (a, b) = self.draft.range();
+        let combined = format!("{}{}{}", &self.draft.text[..a], text, &self.draft.text[b..]);
+        let blocks = blocks_from(&combined);
         if blocks.is_empty() {
             return false;
         }
-        let mut prev = self.draft_after.clone();
+        let mut prev = self
+            .draft_after
+            .clone()
+            .filter(|id| self.block(id).is_some());
         for b in blocks {
             prev = match &prev {
                 Some(p) => self.insert_after(p, b),
                 None => self.append_block(b),
             };
+            if prev.is_none() {
+                return false;
+            }
+        }
+        if self.draft_after.is_some() {
+            self.draft_after = prev;
         }
         self.draft.clear();
         true
@@ -295,35 +368,176 @@ impl crate::App {
     /// Uploads a pasted PNG to Notion and puts it in an image block after `after` (at the end
     /// of the page when `None`), showing it at once from the pasted bytes.
     pub fn paste_image(&mut self, after: Option<&str>, png: Vec<u8>) {
-        self.place_upload(after, "image", "Pasted image.png", "image/png", png);
+        if self.locked() {
+            return;
+        }
+        if png.len() as u64 > MAX_UPLOAD {
+            self.say(TOO_LARGE, self.now);
+            return;
+        }
+        let bytes = Arc::new(OnceLock::from(Ok(Arc::from(png))));
+        self.place_upload(after, "image", "Pasted image.png", "image/png", bytes);
     }
 
     /// Files from the file dialog or dropped on the page: each is uploaded to Notion and added
     /// as an image, PDF, video, audio or file block, in order, after `after` (else at the end).
     pub fn upload_files(&mut self, paths: &[PathBuf], after: Option<&str>, now: f64) {
+        if self.locked() {
+            return;
+        }
         let mut after = after.map(str::to_owned);
+        let mut work = Vec::new();
         for path in paths {
             let name = path
                 .file_name()
                 .map_or_else(|| "File".to_owned(), |n| n.to_string_lossy().into_owned());
-            let bytes = match std::fs::read(path) {
-                Ok(b) if b.len() as u64 > MAX_UPLOAD => {
-                    self.say(
-                        format!("“{name}” is over 20 MB, the most Notion takes in one upload."),
-                        now,
-                    );
-                    continue;
-                }
-                Ok(b) => b,
-                Err(e) => {
-                    self.say(format!("Couldn't read “{name}”: {e}"), now);
-                    continue;
-                }
-            };
             let (kind, mime) = file_kind(&name);
-            if let Some(made) = self.place_upload(after.as_deref(), kind, &name, mime, bytes) {
-                after = Some(made);
+            let bytes = UploadBytes::default();
+            if let Some(temp) =
+                self.place_upload(after.as_deref(), kind, &name, mime, bytes.clone())
+            {
+                after = Some(temp.clone());
+                self.reading_files.push(ReadingFile {
+                    temp,
+                    name,
+                    image: kind == "image",
+                    cover_page: None,
+                    bytes: bytes.clone(),
+                });
+                work.push((path.clone(), bytes));
             }
+        }
+        if work.is_empty() {
+            return;
+        }
+        let wake = self.waker.clone();
+        let fallback = work.clone();
+        let task = std::thread::Builder::new()
+            .name("produktive-files".into())
+            .spawn(move || {
+                for (file, bytes) in work {
+                    let _ = bytes.set(read_file(&file));
+                    if let Some(w) = &wake {
+                        w();
+                    }
+                }
+            });
+        if let Err(e) = task {
+            for (_, data) in fallback {
+                let _ = data.set(Err(e.to_string()));
+            }
+            self.finish_file_reads(now);
+        }
+    }
+
+    pub(crate) fn choose_local_cover(&mut self, tx: &mut rune::Tx) {
+        self.menu = None;
+        let Some(page) = self.current.clone() else {
+            return;
+        };
+        if !self.is_local() || self.locked() {
+            return;
+        }
+        let options = rune::FileDialogOptions::new().filter(
+            "Images",
+            &["png", "jpg", "jpeg", "webp", "gif", "heic", "tiff"],
+        );
+        tx.open_file(options, move |s: &mut crate::App, picked, _| {
+            let Ok(Some(path)) = picked else {
+                return;
+            };
+            if !s.is_local() || s.read_only(&page) || s.item(&page).is_none() {
+                return;
+            }
+            let bytes = UploadBytes::default();
+            let temp = s.next_temp();
+            let wake = s.waker.clone();
+            let work = bytes.clone();
+            if let Err(e) = std::thread::Builder::new()
+                .name("produktive-cover".into())
+                .spawn(move || {
+                    let _ = work.set(read_file(&path));
+                    if let Some(w) = wake {
+                        w();
+                    }
+                })
+            {
+                s.say(format!("Couldn’t load the cover. {e}"), s.now);
+                return;
+            }
+            s.reading_files.push(ReadingFile {
+                temp,
+                name: "Cover".into(),
+                image: true,
+                cover_page: Some(page),
+                bytes,
+            });
+        });
+    }
+
+    pub(crate) fn finish_file_reads(&mut self, now: f64) -> bool {
+        if self.reading_files.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for file in std::mem::take(&mut self.reading_files) {
+            let Some(result) = file.bytes.get() else {
+                self.reading_files.push(file);
+                continue;
+            };
+            changed = true;
+            if let Some(page) = file.cover_page {
+                match result {
+                    Ok(data)
+                        if self.is_local()
+                            && !self.read_only(&page)
+                            && self.item(&page).is_some() =>
+                    {
+                        let url = self.attachment_url(&file.temp);
+                        if let Some(doc) = self.docs.get_mut(&page) {
+                            doc.cover = Some(url.clone());
+                        }
+                        if let Some(cache) = &self.image_cache {
+                            self.images.insert(url, Ok(cache.load(data.clone())));
+                        }
+                        self.keep_page(&page);
+                        if let Some(local) = &mut self.local {
+                            local.add_media(file.temp, data.clone());
+                        }
+                    }
+                    Err(e) => self.say(format!("Couldn’t load the cover. {e}"), now),
+                    _ => {}
+                }
+                continue;
+            }
+            match result {
+                Ok(data) if file.image => {
+                    let url = self.attachment_url(&file.temp);
+                    if let Some(cache) = &self.image_cache
+                        && self.images.contains_key(&url)
+                    {
+                        self.images.insert(url, Ok(cache.load(data.clone())));
+                    }
+                }
+                Err(error) if self.worker.is_none() => self.apply(
+                    crate::worker::Done::UploadFailed {
+                        temp: file.temp,
+                        name: file.name,
+                        error: error.clone(),
+                    },
+                    now,
+                ),
+                _ => {}
+            }
+        }
+        changed
+    }
+
+    fn attachment_url(&self, id: &str) -> String {
+        if self.is_local() {
+            format!("{}{id}", crate::local::FILE_PREFIX)
+        } else {
+            format!("local:{id}")
         }
     }
 
@@ -335,21 +549,33 @@ impl crate::App {
         kind: &'static str,
         name: &str,
         mime: &str,
-        bytes: Vec<u8>,
+        bytes: UploadBytes,
     ) -> Option<String> {
         let page = self.current.clone()?;
         let temp = self.next_temp();
         let block = if kind == "image" {
-            let local_url = format!("local:{temp}");
+            let local_url = self.attachment_url(&temp);
             if let Some(cache) = &self.image_cache {
-                self.images
-                    .insert(local_url.clone(), Ok(cache.load(bytes.clone())));
+                let preview = match bytes.get() {
+                    Some(Ok(data)) => Ok(cache.load(data.clone())),
+                    _ => Err(String::new()),
+                };
+                self.images.insert(local_url.clone(), preview);
             }
             crate::notion::Block::new(
                 temp.clone(),
                 crate::notion::BlockKind::Image {
                     url: local_url,
                     caption: String::new(),
+                },
+            )
+        } else if self.is_local() {
+            crate::notion::Block::new(
+                temp.clone(),
+                crate::notion::BlockKind::Link {
+                    label: name.into(),
+                    url: self.attachment_url(&temp),
+                    kind: kind.into(),
                 },
             )
         } else {
@@ -391,7 +617,8 @@ impl crate::App {
 }
 
 /// The most one upload to Notion takes from here (its single-part limit).
-const MAX_UPLOAD: u64 = 20 * 1024 * 1024;
+pub(crate) const MAX_UPLOAD: u64 = 20 * 1024 * 1024;
+const TOO_LARGE: &str = "This file is over the 20 MB upload limit.";
 
 /// The block a file becomes, by its extension, and its media type.
 pub fn file_kind(name: &str) -> (&'static str, &'static str) {

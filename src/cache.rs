@@ -5,10 +5,14 @@ use std::path::PathBuf;
 
 use crate::notion::{Doc, Item};
 
-const APP_ID: &str = "dev.runtion";
-
+#[cfg(not(test))]
 fn dir() -> Option<PathBuf> {
-    rune::dirs::AppDirs::new(APP_ID).map(|d| d.cache().to_path_buf())
+    rune::dirs::AppDirs::new("dev.runtion").map(|d| d.cache().to_path_buf())
+}
+
+#[cfg(test)]
+fn dir() -> Option<PathBuf> {
+    Some(std::env::temp_dir().join(format!("produktive-cache-test-{}", crate::tests::run_id())))
 }
 
 /// A token's own folder, named by a hash of it, so two workspaces never mix.
@@ -70,11 +74,35 @@ pub fn forget_doc(token: &str, id: &str) {
     }
 }
 
-/// An image's place on disk, named by its address without the query: Notion signs its files'
-/// addresses afresh each hour, but the file behind one stays the same.
+/// Only discard rotating signing fields from known file hosts. External image
+/// services frequently distinguish photos, dimensions or crops using the query.
 fn image_path(token: &str, url: &str) -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
-    let stable = url.split('?').next().unwrap_or(url);
+    let mut stable = url.to_owned();
+    if let Ok(mut parsed) = url::Url::parse(url)
+        && let Some(host) = parsed.host_str()
+        && (host == "files.notion"
+            || [
+                ".amazonaws.com",
+                ".notion.so",
+                ".notion-static.com",
+                ".notionusercontent.com",
+            ]
+            .iter()
+            .any(|suffix| host.ends_with(suffix)))
+        && let Some(query) = parsed.query()
+    {
+        let keep = query
+            .split('&')
+            .filter(|pair| {
+                let name = pair.split('=').next().unwrap_or_default();
+                !name.to_ascii_lowercase().starts_with("x-amz-")
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        parsed.set_query((!keep.is_empty()).then_some(&keep));
+        stable = parsed.to_string();
+    }
     let hash = Sha256::digest(stable.as_bytes());
     let name: String = hash[..16].iter().map(|b| format!("{b:02x}")).collect();
     Some(workspace_dir(token)?.join("images").join(name))
@@ -111,9 +139,149 @@ pub fn save_image(token: &str, url: &str, bytes: &[u8]) {
     write(path, bytes.to_vec());
 }
 
+/// Remove only download caches owned by this connection. The drafts file is
+/// deliberately outside the two disposable directories.
+fn clear_downloads(folder: &std::path::Path) -> std::io::Result<()> {
+    for name in ["images", "pages", "workspace.json", "identity.json"] {
+        let path = folder.join(name);
+        let result = if matches!(name, "images" | "pages") {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        };
+        if let Err(e) = result
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Commit only copies accepted by the UI. A single disk writer preserves the
+/// order of a read, a subsequent save and a later delete of the same document.
+pub(crate) enum Save {
+    Document(Box<Doc>),
+    Workspace(Vec<Item>, Option<String>),
+    Drafts(crate::session::Drafts),
+    Identity(String, String),
+    Image(String, std::sync::Arc<[u8]>),
+    Clear(std::sync::mpsc::Sender<std::io::Result<()>>),
+    Remove(String),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+pub(crate) struct Store {
+    tx: std::sync::mpsc::Sender<Save>,
+}
+
+impl Store {
+    pub fn new(token: std::sync::Arc<str>) -> Option<Store> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let folder = workspace_dir(&token)?;
+        std::thread::Builder::new()
+            .name("produktive-cache".into())
+            .spawn(move || {
+                for op in rx {
+                    match op {
+                        Save::Document(doc) => save_doc(&token, &doc),
+                        Save::Workspace(items, name) => save_items(&token, &items, &name),
+                        Save::Drafts(drafts) => {
+                            if let Ok(bytes) = serde_json::to_vec(&drafts) {
+                                write(folder.join("drafts.json"), bytes);
+                            }
+                        }
+                        Save::Identity(id, name) => {
+                            if let Ok(bytes) = serde_json::to_vec(&(id, name)) {
+                                write(folder.join("identity.json"), bytes);
+                            }
+                        }
+                        Save::Image(url, bytes) => save_image(&token, &url, &bytes),
+                        Save::Clear(reply) => {
+                            let _ = reply.send(clear_downloads(&folder));
+                        }
+                        Save::Remove(id) => forget_doc(&token, &id),
+                        Save::Flush(tx) => {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { tx })
+    }
+
+    pub fn save(&self, op: Save) {
+        let _ = self.tx.send(op);
+    }
+
+    pub fn clear_downloads(&self) -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tx.send(Save::Clear(tx)).map_err(|e| e.to_string())?;
+        rx.recv_timeout(std::time::Duration::from_secs(3))
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+
+    /// Wait only for local disk operations at session boundaries, never for HTTP.
+    pub fn flush(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.tx.send(Save::Flush(tx)).is_ok() {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+        }
+    }
+}
+
+pub fn load_drafts(token: &str) -> Option<crate::session::Drafts> {
+    serde_json::from_slice(&std::fs::read(workspace_dir(token)?.join("drafts.json")).ok()?).ok()
+}
+
+pub fn load_identity(token: &str) -> Option<(String, String)> {
+    serde_json::from_slice(&std::fs::read(workspace_dir(token)?.join("identity.json")).ok()?).ok()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::image_path;
+    use super::*;
+
+    #[test]
+    fn clearing_downloads_preserves_drafts_and_other_workspaces() {
+        let store = Store::new("one".into()).unwrap();
+        let other = Store::new("two".into()).unwrap();
+        let page = crate::demo::doc("home").unwrap();
+        store.save(Save::Document(Box::new(page.clone())));
+        store.save(Save::Image(
+            "https://cdn.example.test/photo".into(),
+            vec![1, 2, 3].into(),
+        ));
+        let mut s = crate::App::demo();
+        s.draft = rune::TextEdit::new("offline draft");
+        s.remember_drafts();
+        store.save(Save::Drafts(s.drafts.clone()));
+        other.save(Save::Document(Box::new(page)));
+        other.flush();
+        store.clear_downloads().unwrap();
+        assert!(load_doc("one", "home").is_none());
+        assert!(load_image("one", "https://cdn.example.test/photo").is_none());
+        assert!(load_doc("two", "home").is_some());
+        let mut restored = crate::App::demo();
+        restored.drafts = load_drafts("one").unwrap();
+        restored.restore_drafts("home");
+        assert_eq!(restored.draft.text, "offline draft");
+        other.clear_downloads().unwrap();
+    }
+
+    #[test]
+    fn external_variants_keep_their_own_cache_identity() {
+        assert_ne!(
+            image_path("t", "https://images.example.test/photo?id=1"),
+            image_path("t", "https://images.example.test/photo?id=2")
+        );
+        assert_ne!(
+            image_path("t", "https://files.notion/photo?id=1&X-Amz-Date=2"),
+            image_path("t", "https://files.notion/photo?id=2&X-Amz-Date=2")
+        );
+    }
 
     #[test]
     fn an_image_keeps_its_place_when_notion_signs_it_again() {

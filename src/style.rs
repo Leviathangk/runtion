@@ -90,7 +90,18 @@ impl App {
 
     /// Whether the open page is locked against edits here.
     pub fn locked(&self) -> bool {
-        self.current_look().locked
+        self.current.as_deref().is_some_and(|id| self.read_only(id))
+    }
+
+    pub(crate) fn read_only(&self, id: &str) -> bool {
+        self.page_look(id).locked || self.workspace_read_only()
+    }
+
+    /// Comments remain available on a locally locked page, but never when
+    /// the connection or its local journal cannot take writes.
+    pub(crate) fn workspace_read_only(&self) -> bool {
+        matches!(&self.sync, crate::Sync::Failed(_) | crate::Sync::SignedOut)
+            || self.worker.as_ref().is_some_and(crate::Worker::unavailable)
     }
 
     /// Changes the open page's look and keeps it for next time.
@@ -99,11 +110,11 @@ impl App {
         let Some(id) = self.current.clone() else {
             return;
         };
+        self.keep_page(&id);
         let mut look = self.page_look(&id);
         f(&mut look);
         if look.locked {
-            self.commit_edit();
-            self.commit_title();
+            self.flush_document_inputs();
         }
         if look == self.default_look {
             self.page_looks.remove(&id);
@@ -115,6 +126,9 @@ impl App {
 
     /// Sets the open page's cover to `url`, or takes it off.
     pub fn set_cover(&mut self, url: Option<String>) {
+        if self.locked() {
+            return;
+        }
         self.menu = None;
         let Some(id) = self.current.clone() else {
             return;
@@ -123,6 +137,7 @@ impl App {
         if let Some(d) = self.docs.get_mut(&id) {
             d.cover.clone_from(&url);
         }
+        self.keep_page(&id);
         self.want_images(&id);
         self.send(crate::worker::Job::SetCover { id, kind, url });
     }

@@ -1,5 +1,4 @@
-//! A small built-in workspace: what the app shows without a token, and what scenes and tests
-//! render, so every render is the same on every machine.
+//! Isolated content for tests and explicit rendering fixtures only.
 
 use crate::notion::{
     Atom, Block, BlockKind as K, Body, Cell, Column, Comment, Doc, Icon, Item, Kind, Parent, Row,
@@ -11,7 +10,7 @@ fn item(id: &str, kind: Kind, title: &str, icon: Option<&str>, parent: Parent) -
         id: id.into(),
         kind,
         title: title.into(),
-        icon: icon.map_or(Icon::None, |e| Icon::Emoji(e.into())),
+        icon: icon.map_or(Icon::None, |v| Icon::Emoji(v.into())),
         parent,
         url: format!("https://www.notion.so/{}", id.replace('-', "")),
     }
@@ -106,10 +105,11 @@ fn page(id: &str, title: &str, icon: Option<&str>, blocks: Vec<Block>) -> Doc {
     Doc {
         id: id.into(),
         title: title.into(),
-        icon: icon.map_or(Icon::None, |e| Icon::Emoji(e.into())),
+        icon: icon.map_or(Icon::None, |v| Icon::Emoji(v.into())),
         url: format!("https://www.notion.so/{id}"),
         cover: None,
         title_prop: "title".into(),
+        row_source: None,
         schema: Vec::new(),
         body: Body::Page {
             props: Vec::new(),
@@ -126,7 +126,7 @@ pub fn doc(id: &str) -> Option<Doc> {
             "Home",
             Some("🏡"),
             vec![
-                b("h-callout", K::Callout { icon: Icon::Emoji("👋".into()), text: runs(&[("", "This is Runtion, a native client for your Notion workspace. Press "), ("c", "Ctrl K"), ("", " to jump to any page.")]) }),
+                b("h-callout", K::Callout { icon: Icon::Emoji("👋".into()), text: runs(&[("", "This is Produktive, a native client for your Notion workspace. Press "), ("c", if cfg!(target_os = "macos") { "⌘ K" } else { "Ctrl K" }), ("", " to jump to any page.")]) }),
                 b("h-h1", K::Heading { level: 1, text: t("This week"), toggle: false }),
                 b("h-p1", K::Paragraph(runs(&[("", "Three things matter this week: ship the "), ("b", "first build"), ("", ", write the "), ("i", "release notes"), ("", ", and "), ("s", "rewrite the renderer"), ("", " leave the renderer alone.")]))),
                 b("h-t1", K::Todo { text: t("Ship the first build"), checked: true }),
@@ -140,7 +140,7 @@ pub fn doc(id: &str) -> Option<Doc> {
                 b("h-b3", K::Bulleted(runs(&[("", "Open anything in the browser from the toolbar, or follow a "), ("https://www.notion.so", "link")]))),
                 b("h-q", K::Quote(t("Make it work, make it right, make it fast."))),
                 b("h-tg", K::Toggle(t("How sync works"))).with(vec![
-                    b("h-tg1", K::Paragraph(t("Runtion reads what the integration can see. Share a page with the integration in Notion to see it here."))),
+                    b("h-tg1", K::Paragraph(t("Produktive reads what the integration can see. Share a page with the integration in Notion to see it here."))),
                 ]),
                 b("h-code", K::Code { code: "export NOTION_TOKEN=ntn_…\ncargo run --release".into(), language: "shell".into() }),
                 b("h-div", K::Divider),
@@ -198,10 +198,13 @@ pub fn doc(id: &str) -> Option<Doc> {
             url: "https://www.notion.so/roadmap".into(),
             cover: None,
             title_prop: "Name".into(),
+            row_source: None,
             schema: Vec::new(),
             body: Body::Database {
                 columns: roadmap_columns(),
                 rows: roadmap_rows(),
+                next_cursor: None,
+                result_view: None,
                 views: roadmap_views(),
                 source: "roadmap-source".into(),
                 inline: false,
@@ -215,10 +218,13 @@ pub fn doc(id: &str) -> Option<Doc> {
             url: "https://www.notion.so/books".into(),
             cover: None,
             title_prop: "Title".into(),
+            row_source: None,
             schema: Vec::new(),
             body: Body::Database {
                 columns: book_columns(),
                 rows: book_rows(),
+                next_cursor: None,
+                result_view: None,
                 views: Vec::new(),
                 source: "books-source".into(),
                 inline: true,
@@ -343,6 +349,7 @@ fn roadmap_views() -> Vec<View> {
         id: id.into(),
         name: name.into(),
         layout: layout.into(),
+        source: Some("roadmap-source".into()),
         filter: None,
         sorts: None,
         group: None,
@@ -417,6 +424,11 @@ fn roadmap_rows() -> Vec<Row> {
             crate::notion::pretty_date(iso)
         },
         raw: iso.into(),
+        date: (!iso.is_empty()).then(|| crate::notion::DateSpan {
+            start: iso.to_owned(),
+            end: None,
+            time_zone: None,
+        }),
         kind: "date".into(),
         ..Cell::default()
     };

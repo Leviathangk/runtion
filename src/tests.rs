@@ -3,7 +3,33 @@
 use super::*;
 use rune::{Env, Key, Mods, Runtime};
 
+mod comments;
+mod content;
+mod databases;
+mod input;
+mod layout;
+mod local_workspace;
+mod locks;
+mod navigation;
+mod network;
+mod saves;
+mod sessions;
+mod structure;
+mod transitions;
+mod workspaces;
+
 const SIZE: (f32, f32) = (1180.0, 760.0);
+
+/// Temp files from a previous test run can outlive its process ID.
+pub(crate) fn run_id() -> u128 {
+    static ID: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        (start.as_nanos() << 32) | u128::from(std::process::id())
+    });
+    *ID
+}
 
 fn runtime() -> Runtime<App> {
     let mut rt = app(AppSpec {
@@ -12,6 +38,18 @@ fn runtime() -> Runtime<App> {
         ..spec()
     })
     .headless_runtime(SIZE, Env::new(true, 2.0));
+    rt.frame(0.0);
+    settle(&mut rt);
+    rt
+}
+
+fn tall() -> Runtime<App> {
+    let mut rt = app(AppSpec {
+        init: App::demo,
+        setup: None,
+        ..spec()
+    })
+    .headless_runtime((1500.0, 1400.0), Env::new(true, 2.0));
     rt.frame(0.0);
     settle(&mut rt);
     rt
@@ -1251,7 +1289,13 @@ fn properties_change_type_go_and_come() {
     rt.state.db.sorts = vec![(3, true), (4, false)];
     tap(&mut rt, "db-col-3");
     tap(&mut rt, "col-delete");
-    assert_eq!(rt.state.confirm_prop, Some(3));
+    assert_eq!(
+        rt.state
+            .confirm_prop
+            .as_ref()
+            .map(|target| target.column.name.as_str()),
+        Some("Due")
+    );
     tap(&mut rt, "prop-delete-confirm");
     assert_eq!(roadmap_columns(&rt).len(), 4);
     assert!(roadmap_columns(&rt).iter().all(|(n, _)| n != "Due"));
@@ -1425,7 +1469,7 @@ fn slash_makes_code_blocks_ready_to_type() {
 #[test]
 fn dropped_files_become_file_blocks() {
     let mut rt = runtime();
-    let dir = std::env::temp_dir().join(format!("runtion-drop-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("produktive-drop-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a scratch folder");
     let pdf = dir.join("Plan.pdf");
     let clip = dir.join("Demo.mp4");
@@ -1634,7 +1678,7 @@ fn a_page_copies_as_markdown() {
         "- Tick to-dos and edit text in place; changes go straight to Notion\n  - Keeps **bold**",
         "```shell\nexport NOTION_TOKEN=ntn_…\ncargo run --release\n```",
         "[link](https://www.notion.so)",
-        "> 👋 This is Runtion",
+        "> 👋 This is Produktive",
     ] {
         assert!(md.contains(want), "missing {want:?} in:\n{md}");
     }
@@ -1661,7 +1705,8 @@ fn the_page_menu_copies_markdown() {
         rt.state
             .notice
             .as_ref()
-            .is_some_and(|(m, _)| m == "Copied as Markdown")
+            .and_then(|n| n.front())
+            .is_some_and(|e| e.options.text == "Copied as Markdown")
     );
 }
 
@@ -1896,7 +1941,7 @@ fn live_writes_toggles() {
         .create_page(
             &Parent::Page(host.id.clone()),
             "title",
-            "Runtion toggle test",
+            "Produktive toggle test",
         )
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
@@ -2330,7 +2375,7 @@ fn live_writes_block_comments() {
         .create_page(
             &Parent::Page(host.id.clone()),
             "title",
-            "Runtion block comment test",
+            "Produktive block comment test",
         )
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
@@ -2369,7 +2414,7 @@ fn live_writes_mentions() {
         .create_page(
             &Parent::Page(host.id.clone()),
             "title",
-            "Runtion mention test",
+            "Produktive mention test",
         )
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
@@ -2443,7 +2488,7 @@ fn live_writes_table() {
         .create_page(
             &Parent::Page(host.id.clone()),
             "title",
-            "Runtion table test",
+            "Produktive table test",
         )
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
@@ -2529,14 +2574,14 @@ fn live_writes_files() {
         .create_page(
             &Parent::Page(host.id.clone()),
             "title",
-            "Runtion upload test",
+            "Produktive upload test",
         )
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
     let result = (|| -> Result<(), String> {
         for (name, bytes) in [
             ("dot.png", PNG),
-            ("notes.txt", b"Runtion upload test".as_slice()),
+            ("notes.txt", b"Produktive upload test".as_slice()),
             ("plan.pdf", b"%PDF-1.4\n%%EOF\n".as_slice()),
         ] {
             let (kind, mime) = paste::file_kind(name);
@@ -2585,7 +2630,11 @@ fn live_writes_code() {
         .find(|i| i.kind == Kind::Page && i.parent == Parent::Workspace)
         .expect("a top-level page to write under");
     let page = c
-        .create_page(&Parent::Page(host.id.clone()), "title", "Runtion code test")
+        .create_page(
+            &Parent::Page(host.id.clone()),
+            "title",
+            "Produktive code test",
+        )
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
     let result = (|| -> Result<(), String> {
@@ -2653,7 +2702,7 @@ fn live_writes_schema() {
         .create_page(
             &Parent::Page(host.id.clone()),
             "title",
-            "Runtion schema test",
+            "Produktive schema test",
         )
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
@@ -2784,7 +2833,7 @@ fn live_writes_round_trip() {
         .create_page(
             &Parent::Page(host.id.clone()),
             "title",
-            "Runtion write test",
+            "Produktive write test",
         )
         .expect("a page is made");
     let _scratch = Scratch(&c, page.id.clone());
@@ -2804,7 +2853,12 @@ fn live_writes_round_trip() {
             Some(&mid.id),
         )?;
         c.delete_block(&mid.id)?;
-        c.set_title(&page.id, Kind::Page, "title", "Runtion write test, renamed")?;
+        c.set_title(
+            &page.id,
+            Kind::Page,
+            "title",
+            "Produktive write test, renamed",
+        )?;
         let gallery = crate::style::cover_url("gradients_2.png");
         c.set_cover(&page.id, Kind::Page, Some(&gallery))?;
         let doc = c.open(&page.id, Kind::Page)?;
@@ -2813,7 +2867,7 @@ fn live_writes_round_trip() {
         };
         let kinds: Vec<&str> = blocks.iter().filter_map(|b| b.kind.api_name()).collect();
         eprintln!("blocks: {kinds:?}, title: {}", doc.title);
-        assert_eq!(doc.title, "Runtion write test, renamed");
+        assert_eq!(doc.title, "Produktive write test, renamed");
         assert_eq!(
             doc.cover.as_deref(),
             Some(gallery.as_str()),
@@ -2956,7 +3010,11 @@ fn live_writes_round_trip() {
                 .is_some_and(|t| t.children.iter().any(|b| b.id == nested.id)),
             "a block appended to a to-do sits inside it"
         );
-        let inner = c.create_page(&Parent::Page(host.id.clone()), "title", "Runtion move test")?;
+        let inner = c.create_page(
+            &Parent::Page(host.id.clone()),
+            "title",
+            "Produktive move test",
+        )?;
         c.move_page(&inner.id, &page.id)?;
         assert_eq!(
             c.parent_of(&inner.id)?,
@@ -3039,7 +3097,7 @@ fn live_writes_round_trip() {
         .map(|col| col.name.clone())
         .unwrap_or_default();
     let row = c
-        .create_page(&Parent::Database(db), &title, "Runtion property test")
+        .create_page(&Parent::Database(db), &title, "Produktive property test")
         .expect("a row is made");
     let props = (|| -> Result<Vec<String>, String> {
         let mut done = Vec::new();
@@ -3124,7 +3182,8 @@ fn a_bad_date_is_refused_with_a_reason() {
         rt.state
             .notice
             .as_ref()
-            .is_some_and(|(m, _)| m.contains("YYYY-MM-DD"))
+            .and_then(|n| n.front())
+            .is_some_and(|e| e.options.text.contains("YYYY-MM-DD"))
     );
 }
 
@@ -3206,7 +3265,7 @@ fn undo_brings_a_trashed_page_back() {
     tap(&mut rt, "page-menu-item-page-trash");
     tap(&mut rt, "trash-confirm");
     assert!(rt.state.item("trip").is_none());
-    tap(&mut rt, "undo");
+    tap(&mut rt, "undo-trash/action");
     assert!(rt.state.item("trip").is_some());
     assert!(
         rt.state.item("trip-packing").is_some(),
@@ -3231,7 +3290,8 @@ fn links_to_pages_and_the_table_of_contents_work() {
 #[test]
 fn connect_opens_from_the_sidebar_and_checks_the_token_shape() {
     let mut rt = runtime();
-    tap(&mut rt, "connect-row");
+    tap(&mut rt, "workspace");
+    tap(&mut rt, "workspace-menu-item-ws-add");
     assert!(rt.state.connect.is_some());
     assert!(
         rt.state
@@ -3264,9 +3324,12 @@ fn connect_opens_from_the_sidebar_and_checks_the_token_shape() {
 }
 
 #[test]
-fn the_demo_account_menu_offers_connect() {
+fn adding_a_workspace_does_not_replace_the_active_workspace_when_cancelled() {
     let mut rt = runtime();
-    tap(&mut rt, "user");
-    tap(&mut rt, "user-menu-item-menu-connect");
+    tap(&mut rt, "workspace");
+    tap(&mut rt, "workspace-menu-item-ws-add");
     assert!(rt.state.connect.is_some());
+    press(&mut rt, Key::Escape, false);
+    assert!(rt.state.connect.is_none());
+    assert_eq!(rt.state.current.as_deref(), Some("home"));
 }

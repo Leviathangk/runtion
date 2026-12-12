@@ -2,6 +2,7 @@
 //! Manager, or the Secret Service (GNOME Keyring, KWallet) on Linux. It is never written to disk
 //! by the app.
 
+// Product renames must not orphan existing vault entries.
 const SERVICE: &str = "dev.runtion";
 const ACCOUNT: &str = "notion-integration-token";
 

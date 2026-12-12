@@ -31,6 +31,7 @@ pub enum Step {
 
 #[derive(Default)]
 pub struct History {
+    page: Option<String>,
     undo: Vec<Vec<Step>>,
     redo: Vec<Vec<Step>>,
     /// The steps of the change under way, and the view run they started in.
@@ -43,21 +44,41 @@ pub struct History {
 }
 
 impl History {
+    pub(crate) fn page_assigned(&mut self, temp: &str, real: &str) {
+        if let Some(page) = &mut self.page {
+            crate::session::replace_id(page, temp, real);
+        }
+    }
+
     pub fn placed(&mut self, temp: &str, real: &str) {
-        self.placed.insert(temp.to_owned(), real.to_owned());
+        // Undo may have already replaced this block while its first write was in flight.
+        self.placed
+            .entry(temp.to_owned())
+            .or_insert_with(|| real.to_owned());
     }
 
     fn real(&self, id: &str) -> String {
-        self.placed
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| id.to_owned())
+        let mut current = id;
+        // A restored block may have several generations of local and remote IDs.
+        // Bound the walk so malformed or repeated receipts cannot form a loop.
+        for _ in 0..self.placed.len() {
+            let Some(next) = self.placed.get(current) else {
+                break;
+            };
+            current = next;
+        }
+        current.to_owned()
+    }
+
+    fn record_copy(&mut self, before: &Block, after: &Block) {
+        self.placed.insert(before.id.clone(), after.id.clone());
+        for (old, new) in before.children.iter().zip(&after.children) {
+            self.record_copy(old, new);
+        }
     }
 
     pub fn clear(&mut self) {
-        self.undo.clear();
-        self.redo.clear();
-        self.open.clear();
+        *self = Self::default();
     }
 
     fn close(&mut self) {
@@ -73,8 +94,15 @@ impl History {
 
 impl App {
     pub fn record(&mut self, step: Step) {
+        if let Some(page) = self.current.clone() {
+            self.keep_page(&page);
+        }
         let run = self.view_runs.get();
         let h = &mut self.history;
+        if h.page != self.current {
+            h.clear();
+            h.page.clone_from(&self.current);
+        }
         if let Some(replay) = h.replay.as_mut() {
             replay.push(step);
             return;
@@ -102,7 +130,14 @@ impl App {
     }
 
     pub fn undo(&mut self) {
+        if self.locked() {
+            return;
+        }
         self.commit_edit();
+        if self.history.page != self.current {
+            self.history.clear();
+            return;
+        }
         self.history.close();
         if let Some(steps) = self.history.undo.pop() {
             let back = self.replay(steps);
@@ -111,7 +146,14 @@ impl App {
     }
 
     pub fn redo(&mut self) {
+        if self.locked() {
+            return;
+        }
         self.commit_edit();
+        if self.history.page != self.current {
+            self.history.clear();
+            return;
+        }
         self.history.close();
         if let Some(steps) = self.history.redo.pop() {
             let back = self.replay(steps);
@@ -151,6 +193,51 @@ impl App {
         }
     }
 
+    /// Reuse the subtree writer, but leave the original block's Undo identity intact.
+    pub fn duplicate_block(&mut self, id: &str) {
+        if self.locked() {
+            return;
+        }
+        self.menu = None;
+        self.flush_document_inputs();
+        let Some(page) = self.current.clone() else {
+            return;
+        };
+        let Some(Step::Restore {
+            owner,
+            index,
+            block,
+            ..
+        }) = self.restore_step(id)
+        else {
+            return;
+        };
+        let parent = owner.clone().unwrap_or_else(|| page.clone());
+        let mut jobs = Vec::new();
+        let Some(copy) = self.rewrite(
+            &block,
+            &parent,
+            Place::After(id.to_owned()),
+            &page,
+            &mut jobs,
+        ) else {
+            self.say(
+                "Expand all nested blocks first. Some block types cannot be duplicated.",
+                self.now,
+            );
+            return;
+        };
+        let temp = copy.id.clone();
+        let Some(list) = self.list_of(owner.as_deref()) else {
+            return;
+        };
+        list.insert(index + 1, copy);
+        for job in jobs {
+            self.send(job);
+        }
+        self.record(Step::Trash { id: temp });
+    }
+
     /// Puts a deleted block back at `index` in `owner` (the page when `None`). Notion brings a
     /// block out of the trash at the end of its parent, not where it was, so a block the app can
     /// write is written again in its place, children and all; only one it can't (an image, a
@@ -173,6 +260,9 @@ impl App {
         let mut jobs = Vec::new();
         let rebuilt = self.rewrite(block, &parent, at, &page, &mut jobs);
         let real = self.history.real(id);
+        if let Some(replacement) = &rebuilt {
+            self.history.record_copy(block, replacement);
+        }
         let Some(list) = self.list_of(owner.as_deref()) else {
             return;
         };
@@ -205,6 +295,9 @@ impl App {
         page: &str,
         jobs: &mut Vec<Job>,
     ) -> Option<Block> {
+        if b.unloaded {
+            return None;
+        }
         let new = NewBlock::like(b, b.kind.text().cloned().unwrap_or_default())?;
         let temp = self.next_temp();
         let mut local = new.local(temp.clone());
@@ -220,7 +313,6 @@ impl App {
                 .children
                 .push(self.rewrite(c, &temp, Place::End, page, jobs)?);
         }
-        self.history.placed(&b.id, &temp);
         Some(local)
     }
 

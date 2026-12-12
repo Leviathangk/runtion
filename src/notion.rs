@@ -1,6 +1,8 @@
 //! The Notion side: the workspace's pages and databases, page content as blocks, and the few
 //! writes the app makes. Everything here blocks, so it only runs on worker threads.
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -254,6 +256,10 @@ impl Text {
         self.0.iter().all(|r| r.text.is_empty())
     }
 
+    pub fn has_fixed_content(&self) -> bool {
+        self.0.iter().any(|r| r.atom == Some(Atom::Fixed))
+    }
+
     /// Whether the editor can hold all of it: everything but highlights and mentions the API
     /// can't write back.
     pub fn is_editable(&self) -> bool {
@@ -448,7 +454,7 @@ pub struct Block {
     pub id: String,
     pub kind: BlockKind,
     pub children: Vec<Block>,
-    /// A toggle whose blocks inside haven't been read yet: they are when it opens.
+    /// Children exist on the server but have not yet been read.
     #[serde(default)]
     pub unloaded: bool,
 }
@@ -466,6 +472,11 @@ impl Block {
     pub fn with(mut self, children: Vec<Block>) -> Block {
         self.children = children;
         self
+    }
+
+    /// Unknown descendants must be protected just like loaded children.
+    pub fn has_children(&self) -> bool {
+        self.unloaded || !self.children.is_empty()
     }
 
     /// Whether Notion lets blocks nest inside it.
@@ -650,9 +661,79 @@ pub struct Cell {
     /// The value as it's typed to edit it: an ISO date, a plain number.
     #[serde(default)]
     pub raw: String,
+    /// Preserve range boundaries and zone when editing the start day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<DateSpan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DateSpan {
+    pub start: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+}
+
+impl DateSpan {
+    fn validate(&self) -> Result<(), String> {
+        use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+        // Explicit offsets can differ within one range. When Notion supplies
+        // a separate zone, compare the two local clock readings in that zone.
+        let instant = |value: &str| -> Result<OffsetDateTime, String> {
+            if let Some(day) = calendar_day(value) {
+                return Ok(day.midnight().assume_utc());
+            }
+            OffsetDateTime::parse(value, &Rfc3339)
+                .or_else(|e| {
+                    if self.time_zone.is_some() {
+                        OffsetDateTime::parse(&format!("{value}Z"), &Rfc3339)
+                    } else {
+                        Err(e)
+                    }
+                })
+                .map_err(|_| "Reload the page to get the complete date and time.".to_owned())
+        };
+        let start = instant(&self.start)?;
+        if let Some(end) = &self.end
+            && start > instant(end)?
+        {
+            return Err("The start cannot be after the end of the range.".into());
+        }
+        Ok(())
+    }
 }
 
 impl Cell {
+    pub fn input(&self) -> &str {
+        if self.kind == "date" {
+            self.raw.get(..10).unwrap_or(&self.raw)
+        } else {
+            &self.raw
+        }
+    }
+
+    /// The editor changes the day only. Do not truncate a timestamp or a range.
+    pub fn edited_value(&self, input: &str) -> Result<PropValue, String> {
+        let day = input.trim();
+        if self.kind == "date" && !self.raw.is_empty() && !day.is_empty() {
+            let Some(mut span) = self.date.clone() else {
+                return Err(
+                    "Reload this page before editing a date from an older saved copy.".into(),
+                );
+            };
+            if parse_day(day).is_none() {
+                return Err("Enter a valid calendar date in YYYY-MM-DD format.".to_owned());
+            }
+            let suffix = span.start.get(10..).unwrap_or("");
+            span.start = format!("{day}{suffix}");
+            span.validate()?;
+            Ok(PropValue::Date(span))
+        } else {
+            Ok(PropValue::Text(input.to_owned()))
+        }
+    }
+
     pub fn text(s: impl Into<String>) -> Cell {
         Cell {
             text: s.into(),
@@ -692,6 +773,11 @@ pub enum Body {
         /// The data source the rows come from.
         #[serde(default)]
         source: String,
+        /// The next batch of the active view, if the displayed rows are partial.
+        #[serde(default)]
+        next_cursor: Option<String>,
+        #[serde(default)]
+        result_view: Option<String>,
         /// It sits inside a page, drawn there as a view, rather than being a page of its own.
         #[serde(default)]
         inline: bool,
@@ -702,6 +788,8 @@ pub enum Body {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct View {
     pub id: String,
+    #[serde(default)]
+    pub source: Option<String>,
     pub name: String,
     /// table, board, list, gallery, calendar, timeline, chart, form, map or dashboard.
     pub layout: String,
@@ -753,6 +841,7 @@ impl View {
             )
         });
         View {
+            source: v["data_source_id"].as_str().map(str::to_owned),
             id: v["id"].as_str().unwrap_or_default().to_owned(),
             name: v["name"].as_str().unwrap_or("Untitled view").to_owned(),
             layout: v["type"].as_str().unwrap_or("table").to_owned(),
@@ -784,6 +873,9 @@ pub struct Doc {
     /// For a database row: its database's columns, for editing the row's properties.
     #[serde(default)]
     pub schema: Vec<Column>,
+    /// For row pages, the source whose schema these properties use.
+    #[serde(default)]
+    pub row_source: Option<String>,
     pub body: Body,
     /// When Notion last saw it change, to tell whether it's worth opening again.
     #[serde(default)]
@@ -904,20 +996,14 @@ const MONTHS: [&str; 12] = [
 
 /// "2026-12-10" or "2026-12-10T08:00:00.000Z" as "Dec 10, 2026".
 pub fn pretty_date(iso: &str) -> String {
-    let date = iso.get(..10).unwrap_or(iso);
-    let mut parts = date.split('-');
-    match (
-        parts.next(),
-        parts.next().and_then(|m| m.parse::<usize>().ok()),
-        parts.next().and_then(|d| d.parse::<u32>().ok()),
-    ) {
-        (Some(y), Some(m @ 1..=12), Some(d)) => format!("{} {d}, {y}", MONTHS[m - 1]),
-        _ => iso.to_owned(),
+    match iso.get(..10).and_then(parse_day) {
+        Some((y, m, d)) => format!("{} {d}, {y:04}", MONTHS[m as usize - 1]),
+        None => iso.to_owned(),
     }
 }
 
 /// A property value as the app shows it.
-fn prop_cell(p: &Value) -> Cell {
+pub(crate) fn prop_cell(p: &Value) -> Cell {
     let ty = p["type"].as_str().unwrap_or_default();
     let v = &p[ty];
     let tint = |o: &Value| o["color"].as_str().and_then(Tint::parse).map(|(t, _)| t);
@@ -955,10 +1041,12 @@ fn prop_cell(p: &Value) -> Cell {
             ..base
         },
         "date" => Cell {
-            raw: v["start"]
-                .as_str()
-                .map(|d| d.get(..10).unwrap_or(d).to_owned())
-                .unwrap_or_default(),
+            raw: v["start"].as_str().unwrap_or_default().to_owned(),
+            date: serde_json::from_value(v.clone()).ok(),
+            ..base
+        },
+        "created_time" | "last_edited_time" => Cell {
+            raw: v.as_str().unwrap_or_default().to_owned(),
             ..base
         },
         "number" => Cell {
@@ -974,12 +1062,41 @@ fn prop_cell(p: &Value) -> Cell {
 }
 
 /// A new value for a property, as the app's controls make it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PropValue {
     Check(bool),
     Choose(Option<String>),
     Many(Vec<String>),
+    Date(DateSpan),
     Text(String),
+}
+
+/// Days in a month of the Gregorian calendar.
+pub(crate) fn days_in(year: i32, month: u32) -> u32 {
+    u8::try_from(month)
+        .ok()
+        .and_then(|m| time::Month::try_from(m).ok())
+        .map_or(0, |m| u32::from(m.length(year)))
+}
+
+/// Strict calendar dates for writes, mentions and rows read from the cache.
+pub(crate) fn parse_day(iso: &str) -> Option<(i32, u32, u32)> {
+    let (year, month, day) = calendar_day(iso)?.to_calendar_date();
+    Some((year, month as u32, u32::from(day)))
+}
+
+fn calendar_day(iso: &str) -> Option<time::Date> {
+    if iso.len() != 10
+        || !iso.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+    {
+        return None;
+    }
+    let year = iso[..4].parse().ok().filter(|y| *y > 0)?;
+    let month = time::Month::try_from(iso[5..7].parse::<u8>().ok()?).ok()?;
+    time::Date::from_calendar_date(year, month, iso[8..].parse().ok()?).ok()
 }
 
 impl PropValue {
@@ -996,29 +1113,25 @@ impl PropValue {
             ("rich_text", PropValue::Text(t)) => json!({ "rich_text": rich(t) }),
             ("number", PropValue::Text(t)) if empty(t) => json!({ "number": null }),
             ("number", PropValue::Text(t)) => {
-                json!({ "number": t.trim().replace(',', ".").parse::<f64>().map_err(|_| format!("“{t}” isn't a number."))? })
+                json!({ "number": parse_number(t).ok_or_else(|| format!("“{t}” isn't a finite number."))? })
             }
             ("url" | "email" | "phone_number", PropValue::Text(t)) if empty(t) => {
                 json!({ kind: null })
             }
             ("url" | "email" | "phone_number", PropValue::Text(t)) => json!({ kind: t.trim() }),
+            ("date", PropValue::Date(span)) => {
+                span.validate()?;
+                json!({"date":span})
+            }
             ("date", PropValue::Text(t)) if empty(t) => json!({ "date": null }),
             ("date", PropValue::Text(t)) => {
                 let d = t.trim();
-                let ok = d.len() == 10
-                    && d.chars().enumerate().all(|(i, c)| {
-                        if i == 4 || i == 7 {
-                            c == '-'
-                        } else {
-                            c.is_ascii_digit()
-                        }
-                    });
-                if !ok {
-                    return Err(format!("Write the date as YYYY-MM-DD, not “{d}”."));
+                if parse_day(d).is_none() {
+                    return Err("Enter a valid calendar date in YYYY-MM-DD format.".to_owned());
                 }
                 json!({ "date": { "start": d } })
             }
-            _ => return Err(format!("Runtion can't change a {kind} property.")),
+            _ => return Err(format!("Produktive can't change a {kind} property.")),
         })
     }
 
@@ -1037,9 +1150,27 @@ impl PropValue {
                 cell.text = v.join(", ");
                 cell.tint = v.first().and_then(|n| tint_of(n));
             }
+            PropValue::Date(span) => {
+                cell.date = Some(span.clone());
+                cell.raw.clone_from(&span.start);
+                cell.text = pretty_date(&span.start);
+                if let Some(end) = &span.end {
+                    cell.text.push_str(&format!(" → {}", pretty_date(end)));
+                }
+            }
+            PropValue::Text(t) if cell.kind == "number" => {
+                cell.raw = parse_number(t).map(fmt_number).unwrap_or_default();
+                cell.text.clone_from(&cell.raw);
+            }
             PropValue::Text(t) => {
+                cell.date = None;
                 cell.raw = t.trim().to_owned();
                 cell.text = if cell.kind == "date" && !t.trim().is_empty() {
+                    cell.date = Some(DateSpan {
+                        start: cell.raw.clone(),
+                        end: None,
+                        time_zone: None,
+                    });
                     pretty_date(t.trim())
                 } else {
                     t.trim().to_owned()
@@ -1136,11 +1267,19 @@ fn prop_text(p: &Value) -> String {
 }
 
 fn fmt_number(n: f64) -> String {
-    if n.fract() == 0.0 && n.abs() < 1e15 {
-        format!("{}", n as i64)
+    n.to_string()
+}
+
+/// Accept the same decimal separator in edits and filters. Serde would otherwise
+/// turn a non-finite float into JSON null, which clears the remote property.
+pub(crate) fn parse_number(value: &str) -> Option<f64> {
+    let v = value.trim();
+    let n = if v.contains(',') {
+        v.replace(',', ".").parse::<f64>()
     } else {
-        format!("{n:.2}")
-    }
+        v.parse::<f64>()
+    };
+    n.ok().filter(|n| n.is_finite())
 }
 
 /// An HTTP agent that reports error statuses as answers, using the platform's TLS where Rust
@@ -1158,6 +1297,27 @@ pub fn agent(timeout_secs: u64) -> ureq::Agent {
     config.build().into()
 }
 
+/// A malformed pagination response must never look like the end of a
+/// workspace or a complete subtree. Otherwise a truncated copy could be saved.
+fn next_cursor(response: &Value, seen: &mut HashSet<String>) -> Result<Option<String>, String> {
+    if response["has_more"] != true {
+        return Ok(None);
+    }
+    let next = response["next_cursor"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or("Notion omitted the next cursor.")?;
+    if !seen.insert(next.to_owned()) {
+        return Err("Notion repeated a cursor.".into());
+    }
+    Ok(Some(next.to_owned()))
+}
+
+pub struct RowBatch {
+    pub rows: Vec<Row>,
+    pub next: Option<String>,
+}
+
 pub struct Client {
     agent: ureq::Agent,
     token: String,
@@ -1166,6 +1326,7 @@ pub struct Client {
     bot: std::sync::OnceLock<Vec<String>>,
     /// Where Notion's API is.
     api: String,
+    cancelled: AtomicBool,
 }
 
 impl Client {
@@ -1175,6 +1336,7 @@ impl Client {
             token,
             bot: std::sync::OnceLock::new(),
             api: API.to_owned(),
+            cancelled: AtomicBool::new(false),
         }
     }
 
@@ -1185,6 +1347,24 @@ impl Client {
             api: api.to_owned(),
             ..Client::new("test".into())
         }
+    }
+
+    pub(crate) fn with_token(&self, token: String) -> Self {
+        Self {
+            api: self.api.clone(),
+            ..Self::new(token)
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    fn ensure_active(&self) -> Result<(), String> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err("Workspace disconnected.".into());
+        }
+        Ok(())
     }
 
     fn own_ids(&self) -> &[String] {
@@ -1204,6 +1384,7 @@ impl Client {
         let auth = format!("Bearer {}", self.token);
         let mut tries = 0;
         loop {
+            self.ensure_active()?;
             tries += 1;
             let res = match (method, &body) {
                 ("GET", _) => self
@@ -1231,13 +1412,7 @@ impl Client {
                     .header("Notion-Version", VERSION)
                     .send_json(b.clone().unwrap_or_else(|| json!({}))),
             };
-            let mut res = res.map_err(|e| match e {
-                ureq::Error::Timeout(_) => SLOW.to_owned(),
-                ureq::Error::Io(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => {
-                    UNREACHABLE.to_owned()
-                }
-                e => e.to_string(),
-            })?;
+            let res = res.map_err(transport_error)?;
             let status = res.status().as_u16();
             if status == 429 {
                 if tries >= 6 {
@@ -1249,26 +1424,14 @@ impl Client {
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
                     .map_or(Duration::from_millis(500 * tries), |secs| {
                         Duration::from_secs_f64(secs.clamp(0.2, 30.0))
                     });
                 std::thread::sleep(wait);
                 continue;
             }
-            let v: Value = res.body_mut().read_json().map_err(|e| e.to_string())?;
-            if status >= 500 {
-                return Err(format!("{TROUBLE} ({status})."));
-            }
-            if status >= 400 {
-                return Err(match status {
-                    401 => "Notion didn't accept that token. Copy the secret again from the integration's page.".to_owned(),
-                    404 => "This page isn't shared with the integration.".to_owned(),
-                    _ => v["message"]
-                        .as_str()
-                        .map_or_else(|| format!("Notion answered {status}."), str::to_owned),
-                });
-            }
-            return Ok(v);
+            return decode_response(res);
         }
     }
 
@@ -1276,6 +1439,7 @@ impl Client {
     pub fn workspace(&self) -> Result<Vec<Item>, String> {
         let mut items = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut cursors = HashSet::new();
         loop {
             let mut body = json!({ "page_size": 100 });
             if let Some(c) = &cursor {
@@ -1317,17 +1481,14 @@ impl Client {
                 };
                 items.push(item);
             }
-            match (v["has_more"].as_bool(), v["next_cursor"].as_str()) {
-                (Some(true), Some(c)) => cursor = Some(c.to_owned()),
-                _ => break,
+            cursor = next_cursor(&v, &mut cursors)?;
+            if cursor.is_none() {
+                break;
             }
         }
         Ok(items)
     }
 
-    /// The first name of the person who added the integration, when Notion says.
-    /// Checks the token with Notion, and returns the first name of whoever added the integration.
-    /// Who the token belongs to: the person who connected it and their workspace.
     /// The workspace's people (not its bots), by id and name. Tokens that can't list users
     /// (personal access tokens, integrations without "read user information") get the person
     /// the token belongs to.
@@ -1345,10 +1506,11 @@ impl Client {
     fn list_people(&self) -> Result<Vec<(String, String)>, String> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut cursors = HashSet::new();
         loop {
             let mut path = "users?page_size=100".to_owned();
             if let Some(c) = &cursor {
-                path.push_str(&format!("&start_cursor={c}"));
+                path.push_str(&format!("&start_cursor={}", encode(c)));
             }
             let v = self.send("GET", &path, None)?;
             for u in v["results"].as_array().into_iter().flatten() {
@@ -1358,14 +1520,15 @@ impl Client {
                     out.push((id.to_owned(), name.to_owned()));
                 }
             }
-            match (v["has_more"].as_bool(), v["next_cursor"].as_str()) {
-                (Some(true), Some(c)) if out.len() < 500 => cursor = Some(c.to_owned()),
-                _ => break,
+            cursor = next_cursor(&v, &mut cursors)?;
+            if cursor.is_none() || out.len() >= 500 {
+                break;
             }
         }
         Ok(out)
     }
 
+    /// The person who connected the integration and their workspace.
     pub fn me(&self) -> Result<Me, String> {
         let v = self.send("GET", "users/me", None)?;
         Ok(Me {
@@ -1393,10 +1556,11 @@ impl Client {
     fn children(&self, id: &str, depth: u8) -> Result<Vec<Block>, String> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut cursors = HashSet::new();
         loop {
             let mut path = format!("blocks/{id}/children?page_size=100");
             if let Some(c) = &cursor {
-                path.push_str(&format!("&start_cursor={c}"));
+                path.push_str(&format!("&start_cursor={}", encode(c)));
             }
             let v = self.send("GET", &path, None)?;
             for raw in v["results"].as_array().into_iter().flatten() {
@@ -1410,16 +1574,16 @@ impl Client {
                     b.kind,
                     BlockKind::Toggle(_) | BlockKind::Heading { toggle: true, .. }
                 );
-                if nested && folds {
+                if nested && (folds || depth >= MAX_DEPTH) {
                     b.unloaded = true;
-                } else if nested && depth < MAX_DEPTH {
+                } else if nested {
                     b.children = self.children(&b.id, depth + 1)?;
                 }
                 out.push(b);
             }
-            match (v["has_more"].as_bool(), v["next_cursor"].as_str()) {
-                (Some(true), Some(c)) => cursor = Some(c.to_owned()),
-                _ => break,
+            cursor = next_cursor(&v, &mut cursors)?;
+            if cursor.is_none() {
+                break;
             }
         }
         Ok(out)
@@ -1439,10 +1603,18 @@ impl Client {
             .to_owned())
     }
 
+    #[cfg(test)]
     pub fn open(&self, id: &str, kind: Kind) -> Result<Doc, String> {
+        self.open_view(id, kind, None)
+    }
+
+    pub fn open_view(&self, id: &str, kind: Kind, view: Option<&str>) -> Result<Doc, String> {
         match kind {
             Kind::Page => self.page(id),
-            Kind::Database => self.database(id),
+            Kind::Database => {
+                let (d, ds) = self.data_source(id)?;
+                self.database_doc(id, &d, ds, view)
+            }
         }
     }
 
@@ -1473,6 +1645,7 @@ impl Client {
             cover: cover_url(&p["cover"]),
             title_prop,
             schema,
+            row_source: p["parent"]["data_source_id"].as_str().map(str::to_owned),
             body: Body::Page {
                 props,
                 blocks: self.children(id, 0)?,
@@ -1495,7 +1668,7 @@ impl Client {
     }
 
     /// A data source's columns, the title first and the rest by name.
-    fn columns(&self, data_source: &str) -> Result<Vec<Column>, String> {
+    pub(crate) fn columns(&self, data_source: &str) -> Result<Vec<Column>, String> {
         let s = self.send("GET", &format!("data_sources/{data_source}"), None)?;
         let mut columns: Vec<Column> = s["properties"]
             .as_object()
@@ -1505,21 +1678,36 @@ impl Client {
         Ok(columns)
     }
 
-    /// A database's saved views, as Notion lists them. Empty when the API can't give them.
-    fn views(&self, database: &str) -> Vec<View> {
-        let Ok(list) = self.send("GET", &format!("views?database_id={database}"), None) else {
-            return Vec::new();
-        };
-        list["results"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v["id"].as_str())
-            .take(12)
-            .filter_map(|id| self.send("GET", &format!("views/{id}"), None).ok())
-            .map(|v| View::parse(&v))
-            .filter(|v| !v.id.is_empty())
-            .collect()
+    /// The list endpoint gives view IDs. Keep the requested view's own source
+    /// so its filters and writes can never accidentally target another table.
+    pub(crate) fn views(&self, database: &str) -> Result<Vec<View>, String> {
+        let base = format!("views?database_id={database}");
+        let mut path = base.clone();
+        let mut seen = HashSet::new();
+        let mut views = Vec::new();
+        let mut cursors = HashSet::new();
+        loop {
+            let list = self.send("GET", &path, None)?;
+            for id in list["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["id"].as_str())
+            {
+                if !seen.insert(id.to_owned()) {
+                    continue;
+                }
+                let view = View::parse(&self.send("GET", &format!("views/{id}"), None)?);
+                if !view.id.is_empty() && view.layout != "dashboard" {
+                    views.push(view);
+                }
+            }
+            let Some(next) = next_cursor(&list, &mut cursors)? else {
+                break;
+            };
+            path = format!("{base}&start_cursor={}", encode(&next));
+        }
+        Ok(views)
     }
 
     /// The rows of data source `source`, with a view's filter and sorts when given.
@@ -1529,7 +1717,8 @@ impl Client {
         columns: &[Column],
         filter: Option<&Value>,
         sorts: Option<&Value>,
-    ) -> Result<Vec<Row>, String> {
+        mut cursor: Option<String>,
+    ) -> Result<RowBatch, String> {
         // Lists return only the title unless asked for more; ask for every column shown.
         let props: String = columns
             .iter()
@@ -1537,9 +1726,13 @@ impl Client {
             .collect::<Vec<_>>()
             .join("&");
         let mut rows = Vec::new();
-        let mut cursor: Option<String> = None;
+        let mut cursors = HashSet::new();
+        if let Some(c) = &cursor {
+            cursors.insert(c.clone());
+        }
         while rows.len() < MAX_ROWS {
-            let mut body = json!({ "page_size": 100, "result_type": "page" });
+            let mut body =
+                json!({ "page_size": 100.min(MAX_ROWS - rows.len()), "result_type": "page" });
             if let Some(f) = filter {
                 body["filter"] = f.clone();
             }
@@ -1549,11 +1742,16 @@ impl Client {
             if let Some(c) = &cursor {
                 body["start_cursor"] = json!(c);
             }
-            let v = self.send(
-                "POST",
-                &format!("data_sources/{source}/query?{props}"),
-                Some(body),
-            )?;
+            // The query is read-only. One retry may recover a gateway fault,
+            // but neither attempt may omit the saved filter, sort or cursor.
+            let path = format!("data_sources/{source}/query?{props}");
+            let v = match self.send("POST", &path, Some(body.clone())) {
+                Err(e) if is_transient(&e) && e != BUSY => {
+                    std::thread::sleep(Duration::from_millis(250));
+                    self.send("POST", &path, Some(body))?
+                }
+                result => result?,
+            };
             for r in v["results"].as_array().into_iter().flatten() {
                 let props = &r["properties"];
                 rows.push(Row {
@@ -1563,34 +1761,23 @@ impl Client {
                     cells: columns.iter().map(|c| prop_cell(&props[&c.name])).collect(),
                 });
             }
-            match (v["has_more"].as_bool(), v["next_cursor"].as_str()) {
-                (Some(true), Some(c)) => cursor = Some(c.to_owned()),
-                _ => break,
+            cursor = next_cursor(&v, &mut cursors)?;
+            if cursor.is_none() {
+                break;
             }
         }
-        Ok(rows)
+        Ok(RowBatch { rows, next: cursor })
     }
 
-    /// A view's rows, as near as Notion allows: a view whose saved filter no longer fits the
-    /// database (a choice since deleted, say) shows its rows unfiltered rather than none.
+    /// Never change the scope of a saved view in response to an error.
     pub fn view_rows(
         &self,
         source: &str,
         columns: &[Column],
         filter: Option<&Value>,
         sorts: Option<&Value>,
-    ) -> Result<Vec<Row>, String> {
-        self.query_rows(source, columns, filter, sorts)
-            .or_else(|e| match filter {
-                Some(_) => self.query_rows(source, columns, None, sorts),
-                None => Err(e),
-            })
-            .or_else(|_| self.query_rows(source, columns, None, None))
-    }
-
-    fn database(&self, id: &str) -> Result<Doc, String> {
-        let (d, ds) = self.data_source(id)?;
-        self.database_doc(id, &d, ds)
+    ) -> Result<RowBatch, String> {
+        self.query_rows(source, columns, filter, sorts, None)
     }
 
     /// Database `id` when it's inline (drawn inside its page), else `None`: a page's child
@@ -1600,18 +1787,43 @@ impl Client {
         if d["is_inline"].as_bool() != Some(true) {
             return Ok(None);
         }
-        self.database_doc(id, &d, ds).map(Some)
+        self.database_doc(id, &d, ds, None).map(Some)
     }
 
-    fn database_doc(&self, id: &str, d: &Value, ds: String) -> Result<Doc, String> {
+    fn database_doc(
+        &self,
+        id: &str,
+        d: &Value,
+        ds: String,
+        preferred: Option<&str>,
+    ) -> Result<Doc, String> {
+        let mut views = self.views(id)?;
+        if let Some(sources) = d["data_sources"]
+            .as_array()
+            .filter(|sources| sources.len() > 1)
+        {
+            for source in sources {
+                let Some(source_id) = source["id"].as_str() else {
+                    continue;
+                };
+                if !views.iter().any(|v| v.source.as_deref() == Some(source_id)) {
+                    views.push(View::parse(&json!({
+                        "id":format!("source-{source_id}"),
+                        "name":source["name"].as_str().unwrap_or("All rows"),
+                        "type":"table","data_source_id":source_id
+                    })));
+                }
+            }
+        }
+        let selected = preferred.and_then(|id| views.iter().find(|v| v.id == id));
+        let active = selected.or_else(|| views.first());
+        let ds = active.and_then(|v| v.source.clone()).unwrap_or(ds);
         let columns = self.columns(&ds)?;
-        let views = self.views(id);
-        let first = views.first();
         let rows = self.view_rows(
             &ds,
             &columns,
-            first.and_then(|v| v.filter.as_ref()),
-            first.and_then(|v| v.sorts.as_ref()),
+            active.and_then(|v| v.filter.as_ref()),
+            active.and_then(|v| v.sorts.as_ref()),
         )?;
         Ok(Doc {
             id: id.to_owned(),
@@ -1621,9 +1833,12 @@ impl Client {
             cover: cover_url(&d["cover"]),
             title_prop: title_prop(),
             schema: Vec::new(),
+            row_source: None,
             body: Body::Database {
                 columns,
-                rows,
+                rows: rows.rows,
+                next_cursor: rows.next,
+                result_view: selected.map(|v| v.id.clone()),
                 views,
                 source: ds,
                 inline: d["is_inline"].as_bool() == Some(true),
@@ -1714,8 +1929,9 @@ impl Client {
             Place::Start => results.first(),
             Place::End => results.last(),
         };
-        made.map(Block::parse)
-            .ok_or_else(|| "Notion didn't return the new block.".to_owned())
+        let made = made.ok_or(MISSING_ID)?;
+        assigned_id(made)?;
+        Ok(Block::parse(made))
     }
 
     /// Sends a file to Notion and returns its upload id, for a block to show it.
@@ -1727,10 +1943,11 @@ impl Client {
         )?;
         let id = made["id"]
             .as_str()
+            .filter(|s| !s.is_empty())
             .ok_or("Notion didn't start the upload.")?
             .to_owned();
         let boundary = format!(
-            "runtion-{:016x}",
+            "produktive-{:016x}",
             bytes.len() as u64 ^ 0x5eed_cafe_f00d_d00d
         );
         let mut body = format!(
@@ -1739,7 +1956,8 @@ impl Client {
         .into_bytes();
         body.extend_from_slice(bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let mut res = self
+        self.ensure_active()?;
+        let res = self
             .agent
             .post(&format!("{}/file_uploads/{id}/send", self.api))
             .header("Authorization", &format!("Bearer {}", self.token))
@@ -1749,8 +1967,8 @@ impl Client {
                 &format!("multipart/form-data; boundary={boundary}"),
             )
             .send(&body[..])
-            .map_err(|e| e.to_string())?;
-        let v: Value = res.body_mut().read_json().map_err(|e| e.to_string())?;
+            .map_err(transport_error)?;
+        let v = decode_response(res)?;
         match v["status"].as_str() {
             Some("uploaded") => Ok(id),
             _ => Err(v["message"]
@@ -1793,21 +2011,38 @@ impl Client {
     }
 
     /// Makes a page under a page or in a database, titled `title`.
+    #[cfg(test)]
     pub fn create_page(
         &self,
         parent: &Parent,
         title_prop: &str,
         title: &str,
     ) -> Result<Item, String> {
+        let source = match parent {
+            Parent::Database(id) => Some(self.data_source(id)?.1),
+            _ => None,
+        };
+        self.create_in(parent, source.as_deref(), title_prop, title)
+    }
+
+    pub fn create_in(
+        &self,
+        parent: &Parent,
+        source: Option<&str>,
+        title_prop: &str,
+        title: &str,
+    ) -> Result<Item, String> {
         let parent_json = match parent {
-            Parent::Database(id) => json!({ "data_source_id": self.data_source(id)?.1 }),
+            Parent::Database(_) => {
+                json!({ "data_source_id": source.filter(|s|!s.is_empty()).ok_or("Wait for the database to finish loading.")? })
+            }
             Parent::Page(id) | Parent::Block(id) => json!({ "page_id": id }),
             Parent::Workspace => return Err("Pick a page to put the new page in.".to_owned()),
         };
         let body = json!({ "parent": parent_json, "properties": { title_prop: { "title": rich(title) } } });
         let v = self.send("POST", "pages", Some(body))?;
         Ok(Item {
-            id: v["id"].as_str().unwrap_or_default().to_owned(),
+            id: assigned_id(&v)?.to_owned(),
             kind: Kind::Page,
             title: title.to_owned(),
             icon: Icon::None,
@@ -1941,28 +2176,37 @@ impl Client {
     }
 
     pub fn comments(&self, page: &str) -> Result<Vec<Comment>, String> {
-        let v = self.send(
-            "GET",
-            &format!("comments?block_id={page}&page_size=100"),
-            None,
-        )?;
-        Ok(v["results"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|c| Comment {
-                id: c["id"].as_str().unwrap_or_default().to_owned(),
-                text: Text::parse(&c["rich_text"]),
-                when: c["created_time"]
-                    .as_str()
-                    .map(pretty_date)
-                    .unwrap_or_default(),
-                mine: c["created_by"]["id"]
-                    .as_str()
-                    .is_some_and(|by| self.own_ids().iter().any(|id| id == by)),
-                author: comment_author(c),
-            })
-            .collect())
+        let mut results = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cursors = HashSet::new();
+        let base = format!("comments?block_id={page}&page_size=100");
+        let mut path = base.clone();
+        loop {
+            let v = self.send("GET", &path, None)?;
+            for c in v["results"].as_array().into_iter().flatten() {
+                let Some(id) = c["id"].as_str() else { continue };
+                if !seen.insert(id.to_owned()) {
+                    continue;
+                }
+                results.push(Comment {
+                    id: id.to_owned(),
+                    text: Text::parse(&c["rich_text"]),
+                    when: c["created_time"]
+                        .as_str()
+                        .map(pretty_date)
+                        .unwrap_or_default(),
+                    mine: c["created_by"]["id"]
+                        .as_str()
+                        .is_some_and(|by| self.own_ids().iter().any(|id| id == by)),
+                    author: comment_author(c),
+                });
+            }
+            let Some(next) = next_cursor(&v, &mut cursors)? else {
+                break;
+            };
+            path = format!("{base}&start_cursor={}", encode(&next));
+        }
+        Ok(results)
     }
 
     pub fn update_comment(&self, id: &str, text: &Text) -> Result<(), String> {
@@ -1992,7 +2236,7 @@ impl Client {
             Some(json!({ "parent": parent, "rich_text": rich(text) })),
         )?;
         Ok(Comment {
-            id: c["id"].as_str().unwrap_or_default().to_owned(),
+            id: assigned_id(&c)?.to_owned(),
             text: Text::parse(&c["rich_text"]),
             when: c["created_time"]
                 .as_str()
@@ -2005,6 +2249,7 @@ impl Client {
 
     /// The bytes behind a file URL (Notion's signed S3 links or an external image).
     pub fn download(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.ensure_active()?;
         let mut res = self.agent.get(url).call().map_err(|e| e.to_string())?;
         if res.status().as_u16() >= 400 {
             return Err(format!("The image answered {}.", res.status().as_u16()));
@@ -2047,19 +2292,54 @@ pub struct Me {
 }
 
 /// Where a new block goes among its parent's children.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Place {
     Start,
     End,
     After(String),
 }
 
+/// Keep the API's closed set of write types when reading a queued job.
+/// Unknown types cannot be replayed safely by this version.
+pub(crate) type BlockType = &'static str;
+
+pub(crate) fn block_type<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BlockType, D::Error> {
+    let name = String::deserialize(d)?;
+    [
+        "paragraph",
+        "heading_1",
+        "heading_2",
+        "heading_3",
+        "bulleted_list_item",
+        "numbered_list_item",
+        "to_do",
+        "toggle",
+        "quote",
+        "callout",
+        "divider",
+        "table_of_contents",
+        "table_row",
+        "code",
+        "equation",
+        "file",
+        "pdf",
+        "image",
+        "video",
+        "audio",
+    ]
+    .into_iter()
+    .find(|&kind| kind == name)
+    .ok_or_else(|| serde::de::Error::custom("unknown block type"))
+}
+
 /// A block to write: what the last line, Return, "Turn into" and indenting make.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NewBlock {
-    pub kind: &'static str,
+    #[serde(deserialize_with = "block_type")]
+    pub kind: BlockType,
     pub text: Text,
     pub checked: bool,
+    pub toggle: bool,
     /// A callout's emoji.
     pub icon: Option<String>,
     /// A code block's language.
@@ -2082,6 +2362,7 @@ impl NewBlock {
             kind,
             text,
             checked: false,
+            toggle: false,
             icon: None,
             language: None,
             upload: None,
@@ -2092,6 +2373,9 @@ impl NewBlock {
 
     /// `b` written again with `text`, for blocks the API can't move or retype in place.
     pub fn like(b: &Block, text: Text) -> Option<NewBlock> {
+        if text.has_fixed_content() {
+            return None;
+        }
         let kind = match &b.kind {
             BlockKind::Divider => "divider",
             BlockKind::TableOfContents => "table_of_contents",
@@ -2106,6 +2390,7 @@ impl NewBlock {
         let mut new = NewBlock::of_kind(kind, text);
         match &b.kind {
             BlockKind::Todo { checked, .. } => new.checked = *checked,
+            BlockKind::Heading { toggle, .. } => new.toggle = *toggle,
             BlockKind::Callout {
                 icon: Icon::Emoji(e),
                 ..
@@ -2116,7 +2401,7 @@ impl NewBlock {
     }
 
     /// Reads Notion's Markdown shortcuts at the start of a line: "# ", "## ", "### ", "- ",
-    /// "* ", "1. ", "[] ", "[x] ", "> ", "---" and "```".
+    /// `* `, `1. `, `[] `, `[x] `, `> `, `---` and fenced code.
     pub fn from_markdown(line: &str) -> NewBlock {
         let shortcuts: [(&str, &str, bool); 13] = [
             ("### ", "heading_3", false),
@@ -2154,17 +2439,17 @@ impl NewBlock {
             "heading_1" => BlockKind::Heading {
                 level: 1,
                 text: t,
-                toggle: false,
+                toggle: self.toggle,
             },
             "heading_2" => BlockKind::Heading {
                 level: 2,
                 text: t,
-                toggle: false,
+                toggle: self.toggle,
             },
             "heading_3" => BlockKind::Heading {
                 level: 3,
                 text: t,
-                toggle: false,
+                toggle: self.toggle,
             },
             "bulleted_list_item" => BlockKind::Bulleted(t),
             "numbered_list_item" => BlockKind::Numbered(t),
@@ -2220,6 +2505,9 @@ impl NewBlock {
             "table_row" => json!({ "cells": vec![Value::Array(Vec::new()); self.width] }),
             _ => json!({ "rich_text": self.text.to_api() }),
         };
+        if self.toggle && self.kind.starts_with("heading_") {
+            body["is_toggleable"] = json!(true);
+        }
         if self.kind == "to_do" {
             body["checked"] = json!(self.checked);
         }
@@ -2231,6 +2519,63 @@ impl NewBlock {
     }
 }
 
+const MISSING_ID: &str = "Notion did not return the new object's ID.";
+
+fn assigned_id(object: &Value) -> Result<&str, String> {
+    object["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| MISSING_ID.into())
+}
+
+fn transport_error(e: ureq::Error) -> String {
+    use std::io::ErrorKind;
+    match e {
+        ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve) => {
+            UNREACHABLE.to_owned()
+        }
+        ureq::Error::Timeout(_) => SLOW.to_owned(),
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => UNREACHABLE.to_owned(),
+        ureq::Error::Io(ref err)
+            if matches!(
+                err.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::NetworkDown
+                    | ErrorKind::AddrNotAvailable
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::NotConnected
+            ) =>
+        {
+            UNREACHABLE.to_owned()
+        }
+        ureq::Error::Io(_) => CONNECTION_LOST.to_owned(),
+        e => e.to_string(),
+    }
+}
+
+/// Check the HTTP status first. A gateway error may be HTML or have no body.
+fn decode_response(mut res: ureq::http::Response<ureq::Body>) -> Result<Value, String> {
+    let code = res.status().as_u16();
+    match code {
+        204 => Ok(Value::Null),
+        401 => Err(AUTH_ERROR.to_owned()),
+        404 => Err("This page isn't shared with the integration.".to_owned()),
+        429 => Err(BUSY.to_owned()),
+        500.. => Err(format!("{TROUBLE} ({code}).")),
+        400.. => {
+            let body = res.body_mut().read_json::<Value>().unwrap_or_default();
+            Err(body["message"]
+                .as_str()
+                .map_or_else(|| format!("Notion answered {code}."), str::to_owned))
+        }
+        _ => res.body_mut().read_json().map_err(transport_error),
+    }
+}
+
+pub const AUTH_ERROR: &str =
+    "Notion didn't accept that token. Copy the secret again from the integration's page.";
+const CONNECTION_LOST: &str = "The connection to Notion was interrupted.";
 const UNREACHABLE: &str = "Couldn't reach Notion. Check your connection.";
 const SLOW: &str = "Notion took too long to answer.";
 const TROUBLE: &str = "Notion is having trouble";
@@ -2239,7 +2584,12 @@ const BUSY: &str = "Notion asked to slow down. It will be tried again.";
 /// Whether error `e` passes on its own: no connection, a timeout, Notion's servers failing or
 /// asking to slow down, rather than Notion refusing the change.
 pub fn is_transient(e: &str) -> bool {
-    e == UNREACHABLE || e == SLOW || e == BUSY || e.starts_with(TROUBLE)
+    e == UNREACHABLE || e == BUSY || uncertain(e)
+}
+
+/// A server error or interrupted reply does not tell us whether the write landed.
+pub fn uncertain(e: &str) -> bool {
+    e == SLOW || e == CONNECTION_LOST || e == MISSING_ID || e.starts_with(TROUBLE)
 }
 
 /// A property ID as views name it: data sources give the same IDs percent-encoded.
@@ -2286,6 +2636,29 @@ fn rich(text: &str) -> Value {
         .map(|c| json!({ "type": "text", "text": { "content": c.iter().collect::<String>() } }))
         .collect();
     Value::Array(pieces)
+}
+
+/// A fresh page response intentionally omits folded subtrees. Carry the last
+/// loaded copy until a children request confirms its replacement. A server leaf
+/// is authoritative, so removing all children still clears the previous copy.
+pub(crate) fn merge_children(incoming: &mut [Block], old: &mut [Block]) {
+    if !old.iter().any(Block::has_children) {
+        return;
+    }
+    let mut previous: std::collections::HashMap<_, _> = old
+        .iter_mut()
+        .filter(|b| !b.children.is_empty())
+        .map(|b| (b.id.as_str(), &mut b.children))
+        .collect();
+    for b in incoming {
+        if let Some(children) = previous.remove(b.id.as_str()) {
+            if b.unloaded && b.children.is_empty() {
+                b.children = std::mem::take(children);
+            } else if !b.children.is_empty() {
+                merge_children(&mut b.children, children);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -14,16 +14,23 @@ pub struct CellEdit {
     pub row: String,
     pub col: usize,
     pub edit: TextEdit,
+    before: Text,
 }
 
 pub fn cell_key(row: &str, col: usize) -> String {
     format!("cell-{row}-{col}")
 }
 
+/// Updating any cell replaces the entire row. A fixed mention in a
+/// neighboring cell would otherwise silently turn into ordinary text.
+pub(crate) fn writable_row(cells: &[Text]) -> bool {
+    !cells.iter().any(Text::has_fixed_content)
+}
+
 impl App {
     fn cell_text(&self, row: &str, col: usize) -> Option<Text> {
         match &self.block(row)?.kind {
-            BlockKind::TableRow(cells) => cells.get(col).cloned(),
+            BlockKind::TableRow(cells) if writable_row(cells) => cells.get(col).cloned(),
             _ => None,
         }
     }
@@ -84,7 +91,7 @@ impl App {
         self.commit_cell();
         self.commit_edit();
         self.commit_code();
-        let Some(text) = self.cell_text(row, col) else {
+        let Some(text) = self.cell_text(row, col).filter(Text::is_editable) else {
             return;
         };
         let mut edit = match self.cell_standin.take() {
@@ -100,16 +107,26 @@ impl App {
         self.cell_edit = Some(CellEdit {
             row: row.to_owned(),
             col,
+            before: editor::from_edit(&edit),
             edit,
         });
     }
 
     /// Saves the cell being written in, here and in Notion, when it changed.
     pub fn commit_cell(&mut self) {
-        let Some(CellEdit { row, col, edit }) = self.cell_edit.take() else {
+        let Some(CellEdit {
+            row,
+            col,
+            edit,
+            before,
+        }) = self.cell_edit.take()
+        else {
             return;
         };
         let new = editor::from_edit(&edit);
+        if new == before || self.locked() {
+            return;
+        }
         let Some(b) = self
             .current_blocks_mut()
             .and_then(|bs| notion::find_block_mut(bs, &row))
@@ -119,8 +136,11 @@ impl App {
         let BlockKind::TableRow(cells) = &mut b.kind else {
             return;
         };
+        if !writable_row(cells) {
+            return;
+        }
         match cells.get_mut(col) {
-            Some(c) if *c != new => *c = new,
+            Some(c) if c.is_editable() && *c != new => *c = new,
             _ => return,
         }
         let body = json!({ "table_row": {
@@ -148,38 +168,45 @@ impl App {
         let Some((table, at)) = self.table_of(&row) else {
             return false;
         };
-        let rows: Vec<String> = table.children.iter().map(|r| r.id.clone()).collect();
         let table_id = table.id.clone();
-        let width = match &table.children[at].kind {
-            BlockKind::TableRow(cells) => cells.len(),
-            _ => 0,
+        let editable = |row: &Block| match &row.kind {
+            BlockKind::TableRow(cells) if writable_row(cells) => {
+                cells.iter().map(Text::is_editable).collect::<Vec<_>>()
+            }
+            _ => Vec::new(),
         };
         match ev.key {
             Key::Tab if bare => {
-                let (r, c) = if m.shift {
-                    match (at, col) {
-                        (0, 0) => return true,
-                        (r, 0) => (r - 1, width.saturating_sub(1)),
-                        (r, c) => (r, c - 1),
-                    }
-                } else if col + 1 < width {
-                    (at, col + 1)
-                } else if at + 1 < rows.len() {
-                    (at + 1, 0)
+                let mut candidates = table.children.iter().enumerate().flat_map(|(r, b)| {
+                    editable(b)
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(move |(c, ok)| ok.then_some((r, c)))
+                });
+                let next = if m.shift {
+                    candidates.rfind(|p| *p < (at, col))
                 } else {
-                    return true;
+                    candidates.find(|p| *p > (at, col))
                 };
-                self.go_to_cell(&rows[r], c, tx);
+                if let Some((r, c)) = next {
+                    let target = table.children[r].id.clone();
+                    self.go_to_cell(&target, c, tx);
+                }
                 true
             }
             Key::Enter if bare && !m.shift => {
-                match rows.get(at + 1) {
-                    Some(next) => self.go_to_cell(next, col, tx),
-                    None => {
-                        self.commit_cell();
-                        if let Some(made) = self.add_table_row(&table_id) {
-                            self.go_to_cell(&made, col, tx);
-                        }
+                if let Some(next) = table
+                    .children
+                    .iter()
+                    .skip(at + 1)
+                    .find(|b| editable(b).get(col) == Some(&true))
+                {
+                    let id = next.id.clone();
+                    self.go_to_cell(&id, col, tx);
+                } else if at + 1 == table.children.len() {
+                    self.commit_cell();
+                    if let Some(made) = self.add_table_row(&table_id) {
+                        self.go_to_cell(&made, col, tx);
                     }
                 }
                 true
@@ -196,6 +223,9 @@ impl App {
     /// Adds an empty row at the bottom of table `table`, here and in Notion, and returns its id
     /// until Notion answers.
     pub fn add_table_row(&mut self, table: &str) -> Option<String> {
+        if self.locked() {
+            return None;
+        }
         let page = self.current.clone()?;
         let temp = self.next_temp();
         let t = notion::find_block_mut(self.current_blocks_mut()?, table)?;

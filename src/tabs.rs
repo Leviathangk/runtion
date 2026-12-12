@@ -7,6 +7,7 @@ use rune::Tx;
 use crate::App;
 use crate::notion::Kind;
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Tab {
     pub id: String,
     pub page: Option<String>,
@@ -28,6 +29,7 @@ impl Tab {
     }
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Tabs {
     pub list: Vec<Tab>,
     pub active: usize,
@@ -45,6 +47,37 @@ impl Default for Tabs {
 }
 
 impl Tabs {
+    pub(crate) fn replace_id(&mut self, temp: &str, real: &str) {
+        for tab in &mut self.list {
+            for id in tab
+                .page
+                .iter_mut()
+                .chain(&mut tab.fresh)
+                .chain(&mut tab.back)
+                .chain(&mut tab.forward)
+            {
+                crate::session::replace_id(id, temp, real);
+            }
+        }
+    }
+
+    pub(crate) fn remove_pages(&mut self, gone: &std::collections::HashSet<String>) {
+        let active = self.active_id().to_owned();
+        self.list.retain_mut(|tab| {
+            tab.back.retain(|p| !gone.contains(p));
+            tab.forward.retain(|p| !gone.contains(p));
+            if tab.fresh.as_ref().is_some_and(|p| gone.contains(p)) {
+                tab.fresh = None;
+            }
+            tab.id == active || tab.page.as_ref().is_none_or(|p| !gone.contains(p))
+        });
+        self.active = self
+            .list
+            .iter()
+            .position(|t| t.id == active)
+            .unwrap_or_default();
+    }
+
     fn make(&mut self) -> Tab {
         self.next += 1;
         Tab::new(format!("t{}", self.next))
@@ -66,8 +99,7 @@ impl App {
 
     /// Shows the tab at `index`: its page, as it was left, and its history.
     fn show_tab(&mut self, index: usize) {
-        self.commit_edit();
-        self.commit_title();
+        self.flush_document_inputs();
         self.store_tab();
         self.tabs.active = index.min(self.tabs.list.len() - 1);
         let t = &self.tabs.list[self.tabs.active];
@@ -103,10 +135,21 @@ impl App {
     /// The tab bar's +: a new tab with a new page in it, inside the page that was open (or a
     /// new row in the database that was).
     pub fn new_tab_page(&mut self, tx: &mut Tx) {
+        if self.locked() {
+            return;
+        }
         let Some(cur) = self.current.clone() else {
-            self.open_palette(tx);
+            if self.is_local() {
+                self.new_page(tx);
+            } else {
+                self.open_palette(tx);
+            }
             return;
         };
+        if self.kind_of(&cur) == Kind::Database && !self.ready_for_row(&cur, crate::OnOpen::NewTab)
+        {
+            return;
+        }
         self.store_tab();
         let tab = self.tabs.make();
         let at = self.tabs.active + 1;
@@ -130,15 +173,16 @@ impl App {
         let Some(i) = self.tabs.list.iter().position(|t| t.id == id) else {
             return;
         };
+        if i == self.tabs.active {
+            self.flush_document_inputs();
+        }
         self.store_tab();
         let closing = self.tabs.list.remove(i);
-        if let Some(fresh) = closing
-            .fresh
-            .filter(|p| closing.page.as_deref() == Some(p.as_str()))
-            && self.untouched(&fresh)
-        {
-            self.discard_page(&fresh, now);
-        }
+        let discard = closing.fresh.filter(|page| {
+            closing.page.as_ref() == Some(page)
+                && !self.tabs.list.iter().any(|t| t.page.as_ref() == Some(page))
+                && self.untouched(page)
+        });
         let active = self.tabs.active;
         if i == active {
             let next = i.min(self.tabs.list.len() - 1);
@@ -153,6 +197,11 @@ impl App {
             self.forward = forward;
         } else if i < active {
             self.tabs.active -= 1;
+        }
+        // Resolve the active index first. Trash also reconciles neighboring
+        // tabs, detached database rows, the offline copy and the Undo offer.
+        if let Some(page) = discard {
+            self.trash_page(page, now);
         }
         self.save_tabs();
     }
@@ -187,29 +236,39 @@ impl App {
         self.save_tabs();
     }
 
-    /// Whether a page is as the + made it: no title and nothing on it.
+    /// A page is eligible for automatic cleanup only until the first intentional change.
+    pub(crate) fn keep_page(&mut self, page: &str) {
+        for tab in &mut self.tabs.list {
+            if tab.fresh.as_deref() == Some(page) {
+                tab.fresh = None;
+            }
+        }
+    }
+
+    /// Check the document too. A server default or external edit can give it content.
     fn untouched(&self, page: &str) -> bool {
         self.docs.get(page).is_some_and(|d| {
-            d.title.trim().is_empty()
+            !self.read_only(page)
+                && !self.has_children(page)
+                && !self.has_draft(page)
+                && !matches!(self.comments.get(page), Some(crate::Comments::Ready(v)) if !v.is_empty())
+                && d.title.trim().is_empty()
+                && d.cover.is_none()
+                && d.icon == crate::notion::Icon::None
+                && !(self.current.as_deref() == Some(page) && !self.draft.text.trim().is_empty())
                 && match &d.body {
-                    crate::notion::Body::Page { blocks, .. } => blocks.is_empty(),
+                    crate::notion::Body::Page { blocks, props } => {
+                        blocks.is_empty()
+                            && props.iter().all(|(_, c)| {
+                                c.text.is_empty()
+                                    && c.raw.is_empty()
+                                    && c.check != Some(true)
+                                    && c.chosen.is_empty()
+                            })
+                    }
                     crate::notion::Body::Database { .. } => false,
                 }
         })
-    }
-
-    fn discard_page(&mut self, page: &str, now: f64) {
-        let kind = self.kind_of(page);
-        if kind != Kind::Page {
-            return;
-        }
-        self.items.retain(|i| i.id != page);
-        self.docs.remove(page);
-        self.send(crate::worker::Job::Trash {
-            id: page.to_owned(),
-            kind,
-        });
-        let _ = now;
     }
 
     /// Where the tabs are kept: per workspace, as page ids differ.

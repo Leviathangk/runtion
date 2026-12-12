@@ -2,8 +2,56 @@
 //! a search, a filter's editor, a column's menu with its name to change. They open from a
 //! trigger like Notra's dropdown menu, on its card, with its rows.
 
+use crate::settings::IconStyle;
 use notra_ui::{Placement, Theme, black, shadow};
 use rune::{El, Icon, col, el, icon, row, spacer, text};
+
+/// Use the same artwork inside Notra controls and the Rune window chrome
+/// as in the menus and document. Other icon sources keep their own identity.
+pub(crate) fn styled_icon(original: &Icon, style: IconStyle) -> Option<&'static Icon> {
+    let name = match original.name {
+        "kit-sidebar" => "sidebar",
+        "kit-inspector" => "sidebar-right",
+        "notra-smile" => "emoji-smile",
+        "notra-chevrons-up-down" => "chevron-up-down",
+        "notra-kbd-arrow-up" => "arrow-up",
+        "notra-kbd-arrow-down" => "arrow-down",
+        name => name
+            .strip_prefix("notra-")
+            .or_else(|| name.strip_prefix("lunicons-two-tone-"))?,
+    };
+    crate::icons::named(name, style)
+}
+
+// Separate callbacks make Rune rebuild memoized controls on a style change.
+fn component_icon(original: &Icon) -> Option<&'static Icon> {
+    styled_icon(original, IconStyle::TwoTone)
+}
+
+pub(crate) fn use_icon_style(style: IconStyle) {
+    rune::text::set_icon_swap(Some(match style {
+        IconStyle::TwoTone => component_icon,
+        IconStyle::Outline => |original| styled_icon(original, IconStyle::Outline),
+        IconStyle::Solid => |original| styled_icon(original, IconStyle::Solid),
+    }));
+}
+
+pub(crate) fn install_icons() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| use_icon_style(IconStyle::default()));
+}
+
+/// Rune can reuse a previous frame's draw commands for unchanged controls.
+/// Include the style in inherited paint state for the window and its overlays
+/// so changing artwork also refreshes those controls, preserving focus and scroll.
+pub(crate) fn window(style: IconStyle, base: El, overlays: Vec<El>) -> El {
+    let mark = match style {
+        IconStyle::TwoTone => 0,
+        IconStyle::Outline => 1,
+        IconStyle::Solid => 2,
+    };
+    rune_kit::root(base, overlays).mark(mark)
+}
 
 const ROW_HEIGHT: f32 = 30.0;
 const ROW_RADIUS: f32 = 10.0;
@@ -61,7 +109,15 @@ pub fn item(
         .focus_highlight(t.c.shell)
         .no_focus_ring();
     if let Some(l) = lead {
-        e = e.child(row().w(16.0).center().child(l));
+        e = e.child(
+            row()
+                .key("lead")
+                .w(16.0)
+                .shrink_by(0.0)
+                .center()
+                .child(l)
+                .a11y_hidden(),
+        );
     }
     e = e
         .child(
@@ -115,6 +171,22 @@ pub fn separator(t: &Theme) -> El {
     el().h(1.0).mx(6.0).my(3.0).fill(t.c.row_border)
 }
 
+/// Keep long menus scrollable inside the window. Notra mounts the popup
+/// last, after its dismiss layer. Apply the limit only to that surface.
+pub fn dropdown(menu: notra_ui::DropdownMenu, look: &crate::view::Look, layer: &mut Vec<El>) -> El {
+    let count = layer.len();
+    let trigger = menu.build(&look.t, layer);
+    if layer.len() > count
+        && let Some(popup) = layer.pop()
+    {
+        let room = (look.window_height - if look.scale > 1.2 { 90.0 } else { 68.0 }).max(140.0);
+        layer.push(popup.max_h(room).scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        }));
+    }
+    trigger
+}
+
 /// Notra's dropdown menu opened at a window point, as a right-click opens a context menu.
 pub fn context(
     t: &Theme,
@@ -152,22 +224,65 @@ impl Pop {
         self
     }
 
-    /// The trigger, with the card holding `content` in the layer while it's open.
+    /// Keep the keyed trigger stable. A closed cell picker should never
+    /// construct an editor and copy every option in its column.
     pub fn build<S: 'static>(
         self,
         t: &Theme,
         trigger: El,
-        content: El,
+        content: impl FnOnce() -> El,
         close: impl Fn(&mut S) + 'static,
         layer: &mut Vec<El>,
     ) -> El {
-        rune_headless::Popover::new(self.key)
+        let popup = rune_headless::Popover::new(self.key)
             .open(self.open)
             .placement(self.placement)
             .gap(6.0)
-            .trigger(trigger)
-            .content(card(t, content))
+            .trigger(trigger);
+        if !self.open {
+            return popup.build(layer);
+        }
+        popup
+            .content(card(
+                t,
+                content().max_h(340.0).scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                }),
+            ))
             .on_close(close)
             .build(layer)
     }
+}
+
+/// A dialog with no automatic header or padding. Its content owns the edge
+/// insets, so a search bar or sidebar can meet the frame on all sides.
+pub fn panel(
+    key: &str,
+    title: &str,
+    body: El,
+    look: &crate::view::Look,
+    close: impl Fn(&mut crate::App) + 'static,
+    layer: &mut Vec<El>,
+) {
+    let c = &look.t.c;
+    let surface = col()
+        .radius(16.0)
+        .continuous_corners()
+        .fill(c.panel)
+        .border(1.0, c.panel_border)
+        .box_shadow(shadow(
+            14.0,
+            46.0,
+            -8.0,
+            black(if look.dark { 0.45 } else { 0.20 }),
+        ))
+        .child(rune_headless::Dialog::focus_shield())
+        .child(body);
+    rune_headless::Dialog::new(key)
+        .open(true)
+        .label(title)
+        .scrim(el().fill(c.scrim).backdrop_blur(2.0))
+        .content(surface)
+        .on_close(close)
+        .build(layer);
 }

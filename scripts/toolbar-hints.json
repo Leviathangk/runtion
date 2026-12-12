@@ -1,0 +1,8 @@
+{"events":[
+ {"t":1.0,"type":"move","key":"new-tab"},
+ {"t":1.6,"type":"mark","name":"new-tab"},
+ {"t":2.0,"type":"move","key":"comments-toggle"},
+ {"t":2.6,"type":"mark","name":"comments"},
+ {"t":3.0,"type":"move","key":"doc-title"},
+ {"t":3.6,"type":"mark","name":"away"}
+]}

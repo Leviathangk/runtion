@@ -2,7 +2,14 @@
 //! checkbox. Answers land in a queue the app drains in `poll`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
+
+mod inbox;
+mod outbox;
+mod writes;
+use inbox::Inbox;
+
+pub(crate) const RECONNECTED: &str = "The previous change failed. Retry with your new connection.";
 
 use rune::Waker;
 
@@ -11,17 +18,22 @@ use crate::notion::{
     Block, Client, Comment, Doc, Item, Kind, NewBlock, Parent, Place, PropValue, Text,
 };
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum Job {
+    #[serde(skip)]
     Sync,
+    #[serde(skip)]
     Open {
+        view: Option<String>,
         seq: u64,
         id: String,
         kind: Kind,
     },
     /// The rows of a database's saved view: its data source queried with the view's filter
     /// and sorts.
+    #[serde(skip)]
     QueryView {
+        cursor: Option<String>,
         db: String,
         view: String,
         source: String,
@@ -30,7 +42,9 @@ pub enum Job {
         sorts: Option<serde_json::Value>,
     },
     /// Opens a page again if it changed in Notion since `edited`, quietly.
+    #[serde(skip)]
     Refresh {
+        view: Option<String>,
         id: String,
         kind: Kind,
         edited: String,
@@ -41,7 +55,8 @@ pub enum Job {
     },
     Edit {
         block: String,
-        kind: &'static str,
+        #[serde(deserialize_with = "crate::notion::block_type")]
+        kind: crate::notion::BlockType,
         text: Text,
     },
     /// Adds `new` inside `parent` (the page or a block) at `at`.
@@ -76,24 +91,28 @@ pub enum Job {
         id: String,
         to: String,
     },
-    /// Uploads a pasted image and puts it in an image block inside `parent` at `at`.
     /// Uploads a file to Notion and adds it as a block of `kind` (image, file, pdf, video or
     /// audio) inside `parent` at `at`.
     Upload {
-        kind: &'static str,
+        #[serde(deserialize_with = "crate::notion::block_type")]
+        kind: crate::notion::BlockType,
         name: String,
         mime: String,
         page: String,
         parent: String,
         at: Place,
         temp: String,
-        bytes: Vec<u8>,
+        // File contents are kept separately so retrying another job does
+        // not re-encode a large binary payload into the queue.
+        #[serde(skip)]
+        bytes: crate::paste::UploadBytes,
     },
     /// Brings a block back from the trash, in its place, with what's inside it.
     RestoreBlock {
         id: String,
     },
     CreatePage {
+        source: Option<String>,
         parent: Parent,
         title_prop: String,
         title: String,
@@ -132,6 +151,7 @@ pub enum Job {
     },
     /// Changes database `db`'s properties (its data source's `properties`), then reads it again.
     Schema {
+        view: Option<String>,
         db: String,
         source: String,
         props: serde_json::Value,
@@ -140,21 +160,26 @@ pub enum Job {
         id: String,
         kind: Kind,
     },
+    #[serde(skip)]
     Comments {
         page: String,
     },
     /// The workspace's people, to mention.
+    #[serde(skip)]
     People,
     /// A toggle's blocks, read when it opens.
+    #[serde(skip)]
     Children {
         page: String,
         block: String,
     },
     /// Which of these blocks have comments, asked one by one and slowly, in the background.
+    #[serde(skip)]
     ScanComments {
         blocks: Vec<String>,
     },
     /// A page's child database: read when it's inline, to draw in the page.
+    #[serde(skip)]
     Inline {
         id: String,
     },
@@ -172,29 +197,38 @@ pub enum Job {
         /// `page` is a block: the comment goes on it.
         block: bool,
     },
+    #[serde(skip)]
     Image {
         url: String,
     },
 }
 
-impl Done {
-    /// A write that failed only for want of a connection (or Notion's servers), worth trying again.
-    fn transient(&self) -> bool {
-        use crate::notion::is_transient;
-        match self {
-            Done::WriteFailed(e)
-            | Done::CreateFailed { error: e, .. }
-            | Done::UploadFailed { error: e, .. } => is_transient(e),
-            Done::Commented {
-                comment: Err(e), ..
-            } => is_transient(e),
-            Done::Schema { error: Some(e), .. } => is_transient(e),
-            _ => false,
-        }
-    }
-}
-
 pub enum Done {
+    Recovered {
+        snapshot: Option<Box<crate::session::Recovery>>,
+        floor: u64,
+    },
+    QueueUnavailable(String),
+    Stale(Box<Done>),
+    CachedSession {
+        identity: Option<(String, String)>,
+        drafts: crate::session::Drafts,
+    },
+    Waiting,
+    PeekFailed {
+        id: String,
+        error: String,
+    },
+    InlineFailed {
+        id: String,
+    },
+    Written,
+    RemovalFailed {
+        page: String,
+        temp: String,
+        block: Block,
+        error: String,
+    },
     /// The last copy on disk, before the network answers.
     Cached {
         items: Vec<Item>,
@@ -234,6 +268,14 @@ pub enum Done {
         page: String,
         comments: Result<Vec<Comment>, String>,
     },
+    ViewLoaded {
+        db: String,
+        view: String,
+        source: String,
+        columns: Vec<crate::notion::Column>,
+        batch: crate::notion::RowBatch,
+        append: bool,
+    },
     ViewRows {
         db: String,
         view: String,
@@ -246,6 +288,7 @@ pub enum Done {
     },
     Image {
         url: String,
+        downloaded: bool,
         bytes: Result<Vec<u8>, String>,
     },
     People(Vec<(String, String)>),
@@ -277,19 +320,26 @@ pub enum Done {
 pub struct Worker {
     client: Arc<Client>,
     token: Arc<str>,
-    done: Arc<Mutex<Vec<Done>>>,
+    done: Arc<Mutex<Inbox>>,
     waker: Waker,
-    writes: mpsc::Sender<Job>,
-    /// Writes sent and not yet done: a page isn't reread while its changes are on the way.
-    pending: Arc<std::sync::atomic::AtomicUsize>,
-    /// The write at the head of the line can't reach Notion and is being tried again.
-    stalled: Arc<std::sync::atomic::AtomicBool>,
+    writes: writes::Writer,
+    store: Option<cache::Store>,
+    first_sync: std::cell::Cell<bool>,
+    scope: Option<String>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // A request already in flight can finish. No retries, pagination or
+        // new comment scans should contact this workspace after disconnect.
+        self.client.cancel();
+    }
 }
 
 impl Job {
     /// Writes run one at a time, in order, so a line added after a line still being saved lands
     /// after it, and an edit to a new block waits for the block to exist.
-    fn is_write(&self) -> bool {
+    pub(crate) fn is_write(&self) -> bool {
         matches!(
             self,
             Job::Check { .. }
@@ -317,7 +367,31 @@ impl Job {
     }
 
     /// Swaps ids the app made up for the ones Notion gave back.
-    fn resolve(self, ids: &HashMap<String, String>) -> Job {
+    fn resolve(mut self, ids: &HashMap<String, String>) -> Job {
+        if ids.is_empty() {
+            return self;
+        }
+        // Page IDs can also be embedded in rich text. Only rewrite typed
+        // mention objects; user content can legitimately say "local-1".
+        let text = match &mut self {
+            Job::Append { new, .. } | Job::Replace { new, .. } => Some(&mut new.text),
+            Job::Edit { text, .. } | Job::EditComment { text, .. } => Some(text),
+            _ => None,
+        };
+        if let Some(text) = text {
+            for run in &mut text.0 {
+                if let Some(crate::notion::Atom::Mention(mention)) = &mut run.atom {
+                    for kind in ["page", "database"] {
+                        if let Some(serde_json::Value::String(id)) =
+                            mention.get_mut(kind).and_then(|v| v.get_mut("id"))
+                            && let Some(real) = ids.get(id)
+                        {
+                            id.clone_from(real);
+                        }
+                    }
+                }
+            }
+        }
         let r = |s: String| ids.get(&s).cloned().unwrap_or(s);
         let place = |p: Place| match p {
             Place::After(a) => Place::After(r(a)),
@@ -396,6 +470,7 @@ impl Job {
                 bytes,
             },
             Job::CreatePage {
+                source,
                 parent,
                 title_prop,
                 title,
@@ -403,10 +478,12 @@ impl Job {
             } => {
                 let parent = match parent {
                     Parent::Page(p) => Parent::Page(r(p)),
+                    Parent::Block(p) => Parent::Block(r(p)),
                     Parent::Database(p) => Parent::Database(r(p)),
                     other => other,
                 };
                 Job::CreatePage {
+                    source,
                     parent,
                     title_prop,
                     title,
@@ -461,112 +538,162 @@ impl Job {
     }
 }
 
+fn credential_scope(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("credential:{:x}", Sha256::digest(token.as_bytes()))
+}
+
 impl Worker {
-    pub fn start(token: String, waker: Waker) -> Worker {
-        Worker::with(Client::new(token.clone()), token, waker)
+    pub fn start(token: String, workspace: Option<&str>, waker: Waker) -> Worker {
+        let credential = credential_scope(&token);
+        let scope = workspace
+            .filter(|id| !id.is_empty() && !outbox::pending(&credential))
+            .map(|id| format!("workspace:{id}"))
+            .unwrap_or(credential);
+        Worker::with(
+            Arc::new(Client::new(token.clone())),
+            token.into(),
+            waker,
+            Some(scope),
+        )
     }
 
     /// A worker writing to a stand-in of Notion's API at `api`.
     #[cfg(test)]
     pub fn at(api: &str, waker: Waker) -> Worker {
-        Worker::with(Client::at(api), "test".into(), waker)
+        Worker::with(Arc::new(Client::at(api)), "test".into(), waker, None)
     }
 
-    fn with(client: Client, token: String, waker: Waker) -> Worker {
-        let (writes, rx) = mpsc::channel::<Job>();
-        let w = Worker {
-            client: Arc::new(client),
-            token: token.into(),
-            done: Arc::default(),
+    #[cfg(test)]
+    pub(crate) fn with_cache(api: &str, key: &str, waker: Waker) -> Worker {
+        Worker::with(
+            Arc::new(Client::at(api)),
+            key.into(),
+            waker,
+            Some(credential_scope(key)),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at_workspace(api: &str, id: &str) -> Worker {
+        Worker::with(
+            Arc::new(Client::at(api)),
+            "test".into(),
+            Arc::new(|| {}),
+            Some(format!("workspace:{id}")),
+        )
+    }
+
+    fn with(client: Arc<Client>, token: Arc<str>, waker: Waker, scope: Option<String>) -> Worker {
+        let done = Arc::default();
+        let writes = writes::Writer::start(
+            Arc::clone(&client),
+            Arc::clone(&done),
+            waker.clone(),
+            scope.as_deref(),
+        );
+        let store = if scope.is_some() && !writes.unavailable() {
+            cache::Store::new(Arc::clone(&token))
+        } else {
+            None
+        };
+        Worker {
+            client,
+            token,
+            done,
             waker,
             writes,
-            pending: Arc::default(),
-            stalled: Arc::default(),
-        };
-        let pending = Arc::clone(&w.pending);
-        let stalled = Arc::clone(&w.stalled);
-        let (client, token, done, waker) = (
-            Arc::clone(&w.client),
-            Arc::clone(&w.token),
-            Arc::clone(&w.done),
-            Arc::clone(&w.waker),
-        );
-        let _ = std::thread::Builder::new()
-            .name("runtion-writes".into())
-            .spawn(move || {
-                let mut ids: HashMap<String, String> = HashMap::new();
-                for job in rx {
-                    let job = job.resolve(&ids);
-                    let page_of = match &job {
-                        Job::Append { page, .. } | Job::Replace { page, .. } => Some(page.clone()),
-                        _ => None,
-                    };
-                    // A write that can't reach Notion waits and goes again, holding the line,
-                    // so the changes after it land after it once Notion is back.
-                    let mut wait = 2;
-                    let answer = loop {
-                        let answer = run(&client, &token, job.clone());
-                        if !answer.as_ref().is_some_and(Done::transient) {
-                            break answer;
-                        }
-                        if !stalled.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                            waker();
-                        }
-                        std::thread::sleep(std::time::Duration::from_secs(wait));
-                        wait = (wait * 2).min(30);
-                    };
-                    if stalled.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                        waker();
-                    }
-                    if let Some(d) = &answer {
-                        match d {
-                            Done::Placed { temp, block, .. } => {
-                                ids.insert(temp.clone(), block.id.clone());
-                            }
-                            Done::Created { temp, item } => {
-                                ids.insert(temp.clone(), item.id.clone());
-                            }
-                            Done::Commented {
-                                temp,
-                                comment: Ok(c),
-                                ..
-                            } => {
-                                ids.insert(temp.clone(), c.id.clone());
-                            }
-                            _ => {}
-                        }
-                    }
-                    let _ = page_of;
-                    pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                    if let Some(d) = answer {
-                        done.lock().expect("worker results").push(d);
-                        waker();
-                    }
-                }
-            });
-        w
+            store,
+            first_sync: std::cell::Cell::new(true),
+            scope,
+        }
     }
 
-    /// How many changes are waiting for Notion to be reachable again, when the oldest can't
-    /// get through.
+    #[cfg(test)]
+    pub(crate) fn queue_path(key: &str) -> std::path::PathBuf {
+        outbox::folder(&credential_scope(key)).unwrap()
+    }
+
+    pub fn fresh(&self) -> Worker {
+        Worker::with(
+            Arc::new(self.client.with_token(self.token.to_string())),
+            self.token.clone(),
+            self.waker.clone(),
+            self.scope.clone(),
+        )
+    }
+
+    pub fn unavailable(&self) -> bool {
+        self.writes.unavailable()
+    }
+
+    pub fn set_closing(&self, closing: bool) -> bool {
+        self.writes.set_closing(closing)
+    }
+
+    pub fn checkpoint(&self, snapshot: crate::session::Recovery) -> Result<(), String> {
+        self.writes.checkpoint(snapshot)
+    }
+
+    pub fn discard(&self) -> Result<(), String> {
+        self.writes.discard()
+    }
+
+    pub fn cache(&self) -> Option<&cache::Store> {
+        self.store.as_ref()
+    }
+
+    pub fn retry(&self) -> bool {
+        self.writes.retry(self.client.clone())
+    }
+
+    pub fn paused(&self) -> bool {
+        self.writes.paused()
+    }
+
+    pub fn bind_verified_workspace(&mut self, workspace: &str) -> Result<(), String> {
+        if let Some(old) = &self.scope
+            && old.starts_with("credential:")
+        {
+            let scope = format!("workspace:{workspace}");
+            self.writes.rebind(scope.clone())?;
+            self.scope = Some(scope);
+        }
+        Ok(())
+    }
+
+    /// The caller verified the workspace ID. The paused writer and all of
+    /// its dependent changes stay intact until the user chooses Retry.
+    pub fn renew(&mut self, token: String) {
+        self.writes.reconnected();
+        self.done.lock().expect("worker results").invalidate_reads();
+        self.client.cancel();
+        self.client = Arc::new(self.client.with_token(token.clone()));
+        self.token = token.into();
+        if self.store.is_some() {
+            self.store = cache::Store::new(self.token.clone());
+        }
+    }
+
+    #[cfg(test)]
     pub fn waiting(&self) -> Option<usize> {
-        self.stalled
-            .load(std::sync::atomic::Ordering::SeqCst)
-            .then(|| self.pending.load(std::sync::atomic::Ordering::SeqCst))
+        self.writes.waiting()
     }
 
-    /// Whether every write sent so far has reached Notion.
     pub fn idle(&self) -> bool {
-        self.pending.load(std::sync::atomic::Ordering::SeqCst) == 0
+        self.writes.idle()
     }
 
     pub fn send(&self, job: Job) {
         if job.is_write() {
-            self.pending
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.writes.send(job).is_err() {
-                self.pending
-                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let mut done = self.done.lock().expect("worker results");
+            done.write_started();
+            if !self.writes.send(job) {
+                done.push(Done::WriteFailed(
+                    "The save worker stopped. Copy your changes before leaving.".into(),
+                ));
+                drop(done);
+                (self.waker)();
             }
             return;
         }
@@ -574,22 +701,33 @@ impl Worker {
         let token = Arc::clone(&self.token);
         let done = Arc::clone(&self.done);
         let waker = Arc::clone(&self.waker);
+        let ticket = done
+            .lock()
+            .expect("worker results")
+            .begin(&job, !self.idle());
         let post = move |d: Done| {
-            done.lock().expect("worker results").push(d);
+            done.lock().expect("worker results").post(&ticket, d);
             waker();
         };
+        let disk = self.scope.is_some();
+        let first = disk && matches!(job, Job::Sync) && self.first_sync.replace(false);
         let spawned = std::thread::Builder::new()
-            .name("runtion-notion".into())
+            .name("produktive-notion".into())
             .spawn(move || match job {
                 Job::Sync => {
-                    if let Some((items, name)) = cache::load_items(&token) {
+                    if first {
+                        post(Done::CachedSession {
+                            identity: cache::load_identity(&token),
+                            drafts: cache::load_drafts(&token).unwrap_or_default(),
+                        });
+                    }
+                    if first && let Some((items, name)) = cache::load_items(&token) {
                         post(Done::Cached { items, name });
                     }
                     match client.workspace() {
                         Ok(items) => {
                             let me = client.me().ok();
                             let name = me.as_ref().and_then(|m| m.first_name.clone());
-                            cache::save_items(&token, &items, &name);
                             post(Done::Synced { items, name, me });
                         }
                         Err(e) => post(Done::SyncFailed(e)),
@@ -602,27 +740,70 @@ impl Worker {
                     columns,
                     filter,
                     sorts,
-                } => post(Done::ViewRows {
-                    rows: client.view_rows(&source, &columns, filter.as_ref(), sorts.as_ref()),
-                    db,
+                    cursor,
+                } => {
+                    let append = cursor.is_some();
+                    let columns = if columns.is_empty() {
+                        client.columns(&source)
+                    } else {
+                        Ok(columns)
+                    };
+                    let result = columns.and_then(|cols| {
+                        let batch = client.query_rows(
+                            &source,
+                            &cols,
+                            filter.as_ref(),
+                            sorts.as_ref(),
+                            cursor,
+                        )?;
+                        Ok((cols, batch))
+                    });
+                    match result {
+                        Ok((columns, batch)) => post(Done::ViewLoaded {
+                            db,
+                            view,
+                            source,
+                            columns,
+                            batch,
+                            append,
+                        }),
+                        Err(error) => post(Done::ViewRows {
+                            db,
+                            view,
+                            rows: Err(error),
+                        }),
+                    }
+                }
+                Job::Refresh {
+                    id,
+                    kind,
+                    edited,
                     view,
-                }),
-                Job::Refresh { id, kind, edited } => {
+                } => {
                     let changed = client.edited_at(&id, kind).is_ok_and(|e| e != edited);
-                    if changed && let Ok(doc) = client.open(&id, kind) {
-                        cache::save_doc(&token, &doc);
+                    if changed && let Ok(doc) = client.open_view(&id, kind, view.as_deref()) {
                         post(Done::Opened { seq: 0, doc });
                     }
                 }
-                Job::Open { seq, id, kind } => {
-                    if let Some(doc) = cache::load_doc(&token, &id) {
+                Job::Open {
+                    seq,
+                    id,
+                    kind,
+                    mut view,
+                } => {
+                    if disk && let Some(doc) = cache::load_doc(&token, &id) {
+                        if view.is_none()
+                            && let crate::Body::Database { result_view, .. } = &doc.body
+                        {
+                            view.clone_from(result_view);
+                        }
                         post(Done::CachedDoc { doc });
                     }
-                    match client.open(&id, kind) {
+                    match client.open_view(&id, kind, view.as_deref()) {
                         Ok(doc) => {
-                            cache::save_doc(&token, &doc);
                             post(Done::Opened { seq, doc });
                         }
+                        Err(error) if seq == 0 => post(Done::PeekFailed { id, error }),
                         Err(error) => post(Done::OpenFailed { seq, error }),
                     }
                 }
@@ -650,26 +831,27 @@ impl Worker {
                         post(Done::People(people));
                     }
                 }
-                Job::Inline { id } => {
-                    if let Ok(Some(doc)) = client.inline_database(&id) {
-                        post(Done::Inline { doc });
-                    }
-                }
+                Job::Inline { id } => match client.inline_database(&id) {
+                    Ok(Some(doc)) => post(Done::Inline { doc }),
+                    Ok(None) => {}
+                    Err(_) => post(Done::InlineFailed { id }),
+                },
                 Job::Comments { page } => post(Done::Comments {
                     comments: client.comments(&page),
                     page,
                 }),
                 Job::Image { url } => {
-                    let bytes = match cache::load_image(&token, &url) {
-                        Some(b) => Ok(b),
-                        None => client.download(&url).inspect(|b| {
-                            cache::save_image(&token, &url, b);
-                        }),
-                    };
-                    post(Done::Image { bytes, url });
+                    let cached = disk.then(|| cache::load_image(&token, &url)).flatten();
+                    let downloaded = cached.is_none();
+                    let bytes = cached.map_or_else(|| client.download(&url), Ok);
+                    post(Done::Image {
+                        bytes,
+                        url,
+                        downloaded,
+                    });
                 }
-                write => {
-                    if let Some(d) = run(&client, &token, write) {
+                mut write => {
+                    if let Some(d) = run(&client, &mut write) {
                         post(d);
                     }
                 }
@@ -683,8 +865,12 @@ impl Worker {
         }
     }
 
+    pub fn take_writes(&self) -> Vec<Done> {
+        self.done.lock().expect("worker results").take_writes()
+    }
+
     pub fn take(&self) -> Vec<Done> {
-        std::mem::take(&mut *self.done.lock().expect("worker results"))
+        self.done.lock().expect("worker results").take()
     }
 }
 
@@ -696,15 +882,15 @@ fn not_ours(e: String) -> String {
         || e.contains("Could not find")
         || e.contains("isn't shared")
     {
-        "Notion only lets Runtion change comments written through it.".to_owned()
+        "Notion only lets Produktive change comments written through it.".to_owned()
     } else {
         e
     }
 }
 
-fn run(client: &Client, token: &str, job: Job) -> Option<Done> {
+fn run(client: &Client, job: &mut Job) -> Option<Done> {
     let failed = |e: String| Some(Done::WriteFailed(e));
-    match job {
+    match job.clone() {
         Job::Check { block, checked } => client.set_checked(&block, checked).err().and_then(failed),
         Job::Edit { block, kind, text } => {
             client.set_text(&block, kind, &text).err().and_then(failed)
@@ -722,15 +908,12 @@ fn run(client: &Client, token: &str, job: Job) -> Option<Done> {
         Job::Replace {
             page,
             parent,
-            old,
             new,
             at,
             temp,
+            ..
         } => match client.append_at(&parent, &new, &at) {
-            Ok(block) => {
-                let _ = client.delete_block(&old);
-                Some(Done::Placed { page, temp, block })
-            }
+            Ok(block) => Some(Done::Placed { page, temp, block }),
             Err(e) => failed(e),
         },
         Job::Delete { block } => client.delete_block(&block).err().and_then(failed),
@@ -750,28 +933,43 @@ fn run(client: &Client, token: &str, job: Job) -> Option<Done> {
             temp,
             bytes,
         } => {
-            let made = client.upload(&name, &mime, &bytes).and_then(|up| {
-                let new = NewBlock {
-                    upload: Some(up),
-                    name: Some(name.clone()),
-                    ..NewBlock::of_kind(kind, Text::default())
-                };
-                client.append_at(&parent, &new, &at)
-            });
-            Some(match made {
-                Ok(block) => Done::Placed { page, temp, block },
-                Err(error) => Done::UploadFailed { temp, name, error },
-            })
+            let upload = match bytes
+                .wait()
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|data| client.upload(&name, &mime, data))
+            {
+                Ok(upload) => upload,
+                Err(error) => return Some(Done::UploadFailed { temp, name, error }),
+            };
+            // Only the append can make a visible duplicate. Release the file
+            // buffer and keep the upload ID for retries of that last request.
+            let new = NewBlock {
+                upload: Some(upload),
+                name: Some(name),
+                ..NewBlock::of_kind(kind, Text::default())
+            };
+            *job = Job::Append {
+                page,
+                parent,
+                new,
+                at,
+                temp,
+            };
+            None
         }
         Job::CreatePage {
+            source,
             parent,
             title_prop,
             title,
             temp,
-        } => Some(match client.create_page(&parent, &title_prop, &title) {
-            Ok(item) => Done::Created { temp, item },
-            Err(error) => Done::CreateFailed { temp, error },
-        }),
+        } => Some(
+            match client.create_in(&parent, source.as_deref(), &title_prop, &title) {
+                Ok(item) => Done::Created { temp, item },
+                Err(error) => Done::CreateFailed { temp, error },
+            },
+        ),
         Job::Rename {
             id,
             kind,
@@ -781,13 +979,7 @@ fn run(client: &Client, token: &str, job: Job) -> Option<Done> {
             .set_title(&id, kind, &title_prop, &title)
             .err()
             .and_then(failed),
-        Job::Trash { id, kind } => match client.trash(&id, kind) {
-            Ok(()) => {
-                cache::forget_doc(token, &id);
-                None
-            }
-            Err(e) => failed(e),
-        },
+        Job::Trash { id, kind } => client.trash(&id, kind).err().and_then(failed),
         Job::Restore { id, kind } => client.restore(&id, kind).err().and_then(failed),
         Job::SetProp {
             page,
@@ -804,12 +996,18 @@ fn run(client: &Client, token: &str, job: Job) -> Option<Done> {
             .and_then(failed),
         Job::RemoveCover { id, kind } => client.remove_cover(&id, kind).err().and_then(failed),
         Job::Patch { block, body } => client.patch_block(&block, &body).err().and_then(failed),
-        Job::Schema { db, source, props } => {
+        Job::Schema {
+            db,
+            source,
+            props,
+            view,
+        } => {
             let error = client.update_schema(&source, &props).err();
-            let doc = client.open(&db, Kind::Database).ok();
-            if let Some(doc) = &doc {
-                cache::save_doc(token, doc);
-            }
+            let doc = if error.is_none() {
+                client.open_view(&db, Kind::Database, view.as_deref()).ok()
+            } else {
+                None
+            };
             Some(Done::Schema { doc, error })
         }
         Job::EditComment { id, text } => client

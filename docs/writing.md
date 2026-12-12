@@ -1,6 +1,6 @@
 # Writing and editing
 
-Every change goes straight to Notion, one after another in the order you made them, so what you see is what's saved. If a write fails, a line at the bottom of the page says why.
+In a [local workspace](local-workspace.md), Produktive saves your edits in the SQLite database on this computer. In a Notion workspace, it sends edits to Notion in order. You can close the app while offline or while changes are pending. Sync resumes when you reopen the same workspace with a connection. A failed save shows a notification with recovery actions. [What to do when a save fails](troubleshooting.md#saving-changes)
 
 ## Edit text in place
 
@@ -46,11 +46,13 @@ Type `/code`, `/equation` or `/mermaid` on an empty line to add one.
 
 Paste one line and it goes in at the caret, keeping the formatting it was copied with. Paste several lines and each becomes a block, read as Markdown: `#` headings, `-` and `1.` lists, `[]` to-dos, `>` quotes, `---` dividers, fenced code blocks with their language, and **bold**, *italic*, `code`, ~~strikethrough~~ and [links](https://example.com) inside a line. The first line joins the text before the caret, and the text after the caret follows the last line. In an empty line, the pasted blocks replace it.
 
-Paste an image and it's uploaded to Notion into an image block below, showing straight away.
+When you paste over a line with nested content, its children stay attached. A divider or code fence keeps the text on either side in separate blocks.
+
+Paste an image to preview it on the page. Wait for the upload to finish before copying its link in Markdown.
 
 ## Tables
 
-Simple tables are written in place: click a cell and type, with formatting kept as in any line. **Tab** and **Shift+Tab** step through the cells, **Return** goes to the cell below (under the last row it adds a row), and **Escape** leaves. Hover a table for the **+** under it to add a row. Notion's API fixes a table's columns when it's made, so add columns in Notion.
+Click a cell to type. **Tab** and **Shift+Tab** move between editable cells, skipping highlights. **Return** goes down and adds a row below the last one. **Escape** leaves the cell. Hover the table and choose **+** to add a row. If a row contains a mention that Produktive cannot write back, edit that row in Notion to preserve the mention.
 
 ## Files
 
@@ -78,7 +80,7 @@ The last line of every page is an empty line that says *Write something…*. Typ
 | `> ` | Quote |
 | `---` | Divider |
 
-After **Return** the next line stays open, so you can keep writing a list line by line. **Escape** closes it.
+After **Return** the next line stays open. **Escape** discards the unfinished line. When you switch pages or close a tab, Produktive keeps that line as a draft on its original page. On connected pages with a Notion ID, drafts are also kept locally between launches.
 
 ## Tick to-dos
 
@@ -95,16 +97,16 @@ Hover a block and two buttons show on its left, as in Notion:
 
 The block menu has:
 
-- **Turn into**: text, heading 1–3, bulleted or numbered list, to-do, toggle, quote or callout. Notion's API can't change a block's type, so Runtion puts a new block of the new type in its place and removes the old one.
-- **Duplicate**: a copy right below.
+- **Turn into**: text, heading 1–3, bulleted or numbered list, to-do, toggle, quote or callout. Notion's API can't change a block's type, so Produktive puts a new block of the new type in its place and removes the old one.
+- **Duplicate** copies a supported block and its descendants below it. Expand nested toggles first. Produktive explains when a block cannot be copied completely.
 - **Copy link to block**: a link that opens the page at this block.
 - **Delete**: removes the block. Notion keeps it in the page history.
 
-Moving works the same way as turning into: the block is written again where you drop it, and the old one is deleted. Blocks with blocks inside them, images, code blocks and links to pages stay where they are, because the API can't write them again whole.
+Moving and changing a block’s type both create a replacement and remove the original. Produktive protects blocks with children, including collapsed toggles whose contents have yet to load. If only the removal fails, **Retry** repeats just that step.
 
 ## Tabs
 
-The bar at the top holds a tab per open page. Each keeps its own page and its own back and forward. **+** at the end of the bar (Ctrl/⌘ T) makes a new page inside the one that's open and shows it in a new tab. If you close that tab while the page is still untitled and empty, the page goes to the trash. Ctrl/⌘-click a page in the sidebar or a link to open it in a new tab. Ctrl/⌘ W closes a tab, and Ctrl Tab moves between them. The tabs you had open come back the next time you start Runtion.
+Each tab has its own page and navigation history. **+** or Ctrl/⌘ T creates a new page or database row in a new tab. Closing a completely untouched new tab moves its blank page to the trash and offers **Undo**. A typed title, property edit, child page or unfinished line keeps the page. Ctrl/⌘-click a sidebar page or link to open it in a new tab. Ctrl/⌘ W closes a tab. Ctrl Tab switches tabs.
 
 ## The sidebar
 
@@ -114,32 +116,35 @@ Hover a page in the sidebar for its **⋯** (or right-click it): new page inside
 
 - **New page**: Ctrl N (⌘N on macOS) makes an untitled page inside the one you're on, with its title ready to type. On a database it adds a row. You can also right-click a page in the sidebar → **New page inside**.
 - **Rename**: click the title, type, press Return.
-- **Icon**: click the page's icon, or **Add icon** above a title without one, and pick an emoji. **Remove icon** is at the bottom of the picker.
-- **Cover**: **Add cover** beside the icon puts one from Notion's gallery across the top; hover the cover for **Change cover** to pick another or remove it. Covers you set in Notion show too.
+- **Icon** opens the emoji picker. Choose **Add icon** if the page has none. To remove an icon, open the page’s **⋯** menu and choose **Remove icon**.
+- **Add cover** opens the image picker in a local workspace or adds an image from the gallery in a Notion workspace. Hover the cover and choose **Change cover** to replace or remove it.
 - **Font, small text, full width, lock**: the page's **⋯** menu sets the font (default, serif or mono), small text, full width, and **Lock page**, which stops edits to the page here. Notion's API doesn't carry these, so they're kept on this computer and don't show in Notion.
-- **Move to trash**: **⋯** → **Move to trash**, or right-click it in the sidebar. Runtion asks first. Pages inside it go too. For a few seconds afterwards **Undo** at the bottom of the window brings them back, and Notion keeps them in its trash for 30 days.
+- **Move to trash**: **⋯** → **Move to trash**, or right-click it in the sidebar. Produktive asks first. Pages inside it go too. For a few seconds afterwards **Undo** at the bottom of the window brings them back, and Notion keeps them in its trash for 30 days.
 - **Copy link** and **Open in Notion** are in the same menus.
-- **Copy as Markdown**: **⋯** → **Copy as Markdown** puts the page on the clipboard as Markdown: headings, lists and to-dos, quotes and callouts, code fences, tables, images, equations, and bold, italic, code, strikethrough and links. A database copies as a table of its rows.
+- **Copy as Markdown** in the **⋯** menu includes the current editor contents and unfinished line. It preserves checkboxes, links, code, tables and loaded nested blocks. Expand collapsed sections first for a complete copy. Produktive warns if some content is unavailable. A database copies the loaded rows in its current view, with the visible columns, local filters and sorts.
 
 ## Comments
 
-The speech-bubble button in the toolbar (Ctrl Shift M, ⌘⇧M on macOS) opens the page's comments beside it, each with who wrote it and when. Type at the bottom and press Return to add one.
+The speech-bubble button in the toolbar (Ctrl Shift M, ⌘⇧M on macOS) opens the page's comments beside it, each with who wrote it and when. Type at the bottom and press Return or choose **Send comment** to add one.
 
-To talk about one block, open its menu (the **⋮⋮** handle or a right-click) and pick **Comment**. The pane then shows that block's comments under a quote of it, and what you add goes on the block; **Page** goes back to the page's own. Blocks with comments show a count in the right margin that opens them. Notion's API lists comments one block at a time, so when a page opens Runtion asks about its first 40 blocks with text, slowly and in the background, and the counts appear as the answers come.
+Each page and block keeps its own comment draft. If a post is refused, look for the text in its original discussion. On narrow windows the sidebar can hide while the discussion is open. Close comments to get the previous layout back.
+
+To talk about one block, open its menu (the **⋮⋮** handle or a right-click) and pick **Comment**. The pane then shows that block's comments under a quote of it, and what you add goes on the block; **Page** goes back to the page's own. Blocks with comments show a count in the right margin that opens them. Notion's API lists comments one block at a time, so when a page opens Produktive asks about its first 40 blocks with text, slowly and in the background, and the counts appear as the answers come.
 
 ![Comments on a block](images/block-comments-dark.png)
 
-Hover a comment you wrote and use its **⋯** menu to **Edit** it (Return saves, Escape cancels) or **Delete** it. Notion's API only lets an integration change comments written through it. The menu shows on comments credited to you, and if Notion refuses one you wrote in Notion itself, a line at the bottom of the page says so.
+Hover a comment you wrote and use its **⋯** menu to **Edit** it (Return saves, Escape cancels) or **Delete** it. Notion's API only lets an integration change comments written through it. A notification explains if Notion refuses the change.
 
 ## Settings
 
-**Settings** (Ctrl , or ⌘, on macOS, and in the menu under your name) has:
+Open **Settings** from the account menu, or press Ctrl+, or ⌘, on macOS. Search across all preferences, or choose a category in the sidebar. Changes apply immediately. **Appearance** has selectable theme previews, and **Pages** shows how the font, text size and margins will look.
 
-- **Theme**: follow the system, or always light or dark.
-- **Translucent window**: the desktop shows blurred through the window where the system draws it.
-- **Pages**: the font, small text and full width pages get unless you set them on the page itself.
-- **Open on launch**: the tabs you left open, or the workspace's first page.
-- **Updates**: install them automatically, or **Check now**.
-- **Workspace**: connect another one; switch between them from the top of the sidebar.
+- **Theme** follows the system or stays light or dark.
+- **Icon style** in **Appearance** lets you preview **Outline**, **Two-tone** (the default) and **Solid**. Select a style or use the arrow keys to change the controls throughout the app. Your choice works offline and stays selected after you quit. Your page emoji and custom images stay the same.
+- **Translucent window** shows the blurred desktop through the sidebar where supported. The light theme keeps a white reading surface.
+- **Pages** controls the defaults for pages without individual overrides.
+- **Open on launch** restores your previous tabs or opens the workspace's first page.
+- **Updates** lets you turn scheduled installation on or off. **Check now** looks for a version. Choose **Install** and then **Restart** to apply it manually.
+- **Workspace** lets you open the local workspace or add another Notion connection. In the local workspace you can also find the database and [enable sync](local-workspace.md#sync-with-icloud-drive).
 
 ![Settings](images/settings-light.png)

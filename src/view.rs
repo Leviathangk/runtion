@@ -16,8 +16,9 @@ use crate::icons;
 use crate::notion::{Body, Icon as PageIcon, Kind, Parent, Tint};
 use crate::{App, Comments, Load, MenuAt, Sync, Update};
 
-/// How much of the page colour frosts the blurred desktop: about 30% where the system material
-/// carries its own tint (macOS, Windows), more over Wayland's untinted compositor blur.
+/// A light window can be drawn on a dark system material. Keep just a
+/// hint of the desktop in the sidebar and use opaque paper in light mode.
+const LIGHT_FROST: f32 = 0.92;
 const FROST: f32 = 0.3;
 const FROST_UNTINTED: f32 = 0.5;
 pub const READING_W: f32 = 720.0;
@@ -48,6 +49,9 @@ pub struct Look {
     /// The page's font and how much its text is scaled (small text reads at 14/16).
     pub family: rune::tok::Family,
     pub scale: f32,
+    pub panel_width: f32,
+    pub window_width: f32,
+    pub window_height: f32,
 }
 
 impl Look {
@@ -58,10 +62,15 @@ impl Look {
         self.fg(if self.dark { 0.86 } else { 0.84 })
     }
     pub fn muted(&self) -> Color {
-        self.fg(if self.dark { 0.54 } else { 0.56 })
+        self.fg(if self.dark { 0.65 } else { 0.66 })
     }
+    /// Secondary layers in two-tone artwork already carry 40% opacity.
+    pub fn icon(&self) -> Color {
+        self.fg(if self.dark { 0.88 } else { 0.79 })
+    }
+
     pub fn faint(&self) -> Color {
-        self.fg(if self.dark { 0.34 } else { 0.30 })
+        self.fg(if self.dark { 0.56 } else { 0.57 })
     }
     pub fn line(&self) -> Color {
         self.fg(if self.dark { 0.08 } else { 0.06 })
@@ -93,17 +102,26 @@ impl Look {
             crate::style::Font::Mono => rune::tok::Family::SystemMono,
         };
         if page.small {
-            look.scale = 14.0 / 16.0;
+            look.scale *= 14.0 / 16.0;
         }
         look
     }
+    pub fn reading_width(&self, wide: bool) -> f32 {
+        let available = self.panel_width - 2.0 * GUTTER;
+        if wide {
+            available
+        } else {
+            available.min(READING_W)
+        }
+    }
+
     pub fn body(&self) -> TextStyle {
         self.style(15.0, 24.0, 400.0)
     }
     pub fn mono(&self) -> TextStyle {
         TextStyle {
-            size: 13.0,
-            line_height: 21.0,
+            size: 13.0 * self.scale,
+            line_height: 21.0 * self.scale,
             ..self.k.ty.mono
         }
     }
@@ -152,6 +170,12 @@ fn kit(dark: bool) -> Kit {
         }
     };
     let mut k = Kit::from_palette_focus(seed, PaletteFocus::Ink);
+    if !dark {
+        k.c.text_muted = hex("#39393D");
+        k.c.text_faint = hex("#595960");
+        k.c.icon_muted = hex("#44444A");
+        k.c.icon_faint = hex("#5B5B61");
+    }
     k.metrics.button = Some(BySize {
         regular: ButtonMetrics {
             height: 32.0,
@@ -173,11 +197,26 @@ fn kit(dark: bool) -> Kit {
     k
 }
 
-/// Notra UI's anatomy in Runtion's colours: its neutral theme, flat fills, and our panel, ink,
+/// Notra UI's anatomy in Produktive's colours: its neutral theme, flat fills, and our panel, ink,
 /// contrast and borders in place of Notra's.
 fn notra_theme(dark: bool, k: &Kit) -> notra_ui::Theme {
     let hex = |h: &str| rune::color::hex(h).expect("a valid colour");
     let mut t = notra_ui::Theme::neutral(dark).flat();
+    let control_scale = k.text_scale().min(1.25);
+    for style in [
+        &mut t.ty.xs3,
+        &mut t.ty.xs2,
+        &mut t.ty.xs,
+        &mut t.ty.compact,
+        &mut t.ty.sm,
+        &mut t.ty.base,
+        &mut t.ty.lg,
+        &mut t.ty.xl2,
+        &mut t.ty.code,
+    ] {
+        style.size *= control_scale;
+        style.line_height *= control_scale;
+    }
     let (panel, ink) = if dark {
         (hex("#111111"), hex("#EDEDED"))
     } else {
@@ -195,7 +234,7 @@ fn notra_theme(dark: bool, k: &Kit) -> notra_ui::Theme {
     c.secondary = tone(0.08);
     c.secondary_foreground = ink;
     c.muted = tone(0.05);
-    c.muted_foreground = tone(0.56);
+    c.muted_foreground = tone(if dark { 0.78 } else { 0.70 });
     c.subtle_foreground = tone(0.7);
     c.border = tone(if dark { 0.12 } else { 0.10 });
     c.input = c.border;
@@ -223,14 +262,6 @@ fn page_alpha(s: &App, cx: &Cx<App>) -> f32 {
     }
 }
 
-pub fn shortcut(key: &str) -> String {
-    if cfg!(target_os = "macos") {
-        format!("⌘{key}")
-    } else {
-        format!("Ctrl {key}")
-    }
-}
-
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let dark = s.is_dark(cx.system_dark());
     s.dark.set(dark);
@@ -252,13 +283,50 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if caret.is_some() || s.link_draft.is_none() {
         s.caret.set(caret);
     }
-    let alpha = page_alpha(s, cx);
-    let mut k = kit(dark);
+    let alpha = page_alpha(s, cx).max(if dark { 0.0 } else { LIGHT_FROST });
+    let (width, height) = cx.window_size();
+    let can_comment = s
+        .current
+        .as_deref()
+        .is_some_and(|c| s.kind_of(c) == Kind::Page);
+    let mut inspector = if s.peek.is_some() {
+        s.peek_pane
+    } else {
+        s.comments_pane
+    };
+    if !can_comment && s.peek.is_none() {
+        inspector.set_open(false);
+    }
+    // Preserve the saved widths. Only the current layout has to give up space.
+    let budget = (width - 392.0).max(0.0);
+    inspector.set_width(inspector.width().min(budget));
+    let mut sidebar_state = s.sidebar;
+    let room = budget - inspector.shown_width();
+    if room < sidebar_state.min_width() {
+        sidebar_state.set_open(false);
+    } else {
+        sidebar_state.set_width(sidebar_state.width().min(room));
+    }
+    s.sidebar_hidden
+        .set(!sidebar_state.is_open() && s.sidebar.is_open());
+    // The split view insets only the edges touching the window.
+    let left = if sidebar_state.is_open() {
+        sidebar_state.shown_width()
+    } else {
+        8.0
+    };
+    let right = if inspector.is_open() {
+        inspector.shown_width()
+    } else {
+        8.0
+    };
+    let panel_width = width - left - right;
+    let mut k = kit(dark).with_text_scale(cx.system_text_scale());
     let hex = |h: &str| rune::color::hex(h).expect("a valid colour");
     let (ground, panel, panel_alpha) = if dark {
         (hex("#0A0A0A"), hex("#111111"), 0.74)
     } else {
-        (hex("#F5F5F5"), Color::WHITE, 0.80)
+        (hex("#F5F5F7"), Color::WHITE, 1.0)
     };
     k.c.bg_deep = ground.alpha(alpha);
     k.c.bg_base = panel.alpha(if alpha < 1.0 { panel_alpha } else { 1.0 });
@@ -271,19 +339,33 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         ink: if dark { Color::WHITE } else { Color::BLACK },
         dark,
         family: k.ty.body.family,
-        scale: 1.0,
+        scale: k.text_scale(),
+        panel_width,
+        window_width: width,
+        window_height: height,
         t: notra_theme(dark, &k),
         k,
     };
     let k = &look.k;
 
     let mut layer = Vec::new();
+    if s.sync == Sync::SignedOut {
+        crate::settings::settings_dialog(s, &look, &mut layer);
+        crate::notifications::draw(s, &look, &mut layer);
+        return crate::ui::window(s.icon_style, crate::login::screen(s, &look), layer);
+    }
     let side = sidebar(s, &look, &mut layer);
     let main = main_panel(s, &look, &mut layer);
-    let tabs_width = cx.layout_size("panel").map(|z| (z[0] - 200.0).max(120.0));
+    // When the sidebar is hidden, the native titlebar controls also share this row.
+    let inset = if sidebar_state.is_open() {
+        198.0
+    } else {
+        288.0
+    };
+    let tabs_width = (panel_width - inset).max(96.0);
     let toolbar = toolbar(s, &look, &mut layer, tabs_width);
     let mut split = SplitView::new(main)
-        .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, side)
+        .sidebar(&sidebar_state, |s: &mut App| s.sidebar_control(), side)
         .toolbar(toolbar)
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
@@ -291,19 +373,15 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .sidebar_padding(10.0, 10.0)
         .sidebar_toggle(SidebarToggle::new().in_header())
         .reduced_motion(cx.is_reduced_motion());
-    let can_comment = s
-        .current
-        .as_deref()
-        .is_some_and(|c| s.kind_of(c) == Kind::Page);
     if s.peek.is_some() {
         split = split.inspector(
-            &s.peek_pane,
+            &inspector,
             |s: &mut App| &mut s.peek_pane,
             peek_pane(s, &look, &mut layer),
         );
     } else if can_comment {
         split = split.inspector(
-            &s.comments_pane,
+            &inspector,
             |s: &mut App| &mut s.comments_pane,
             comments_pane(s, &look, &mut layer),
         );
@@ -320,13 +398,44 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     crate::settings::settings_dialog(s, &look, &mut layer);
     if s.connect.is_some() {
-        connect_dialog(s, &look, &mut layer);
+        crate::login::dialog(s, &look, &mut layer);
     }
+    if let Some(clear) = s.disconnect_prompt {
+        let remove = nu::Switch::new(clear)
+            .label("Remove downloaded pages and images")
+            .trailing()
+            .on_toggle(move |s: &mut App| s.disconnect_prompt = Some(!clear))
+            .build(&look.t)
+            .key("clear-downloads");
+        let cancel = nu::Button::new("Cancel")
+            .variant(nu::ButtonVariant::Outline)
+            .on_press(|s: &mut App| s.disconnect_prompt = None)
+            .build(&look.t)
+            .key("disconnect-cancel");
+        let confirm = nu::Button::new("Disconnect")
+            .icon(&icons::UNLINK)
+            .variant(nu::ButtonVariant::Destructive)
+            .on_press_tx(|s: &mut App, tx: &mut Tx| s.disconnect(tx.clock()))
+            .build(&look.t)
+            .key("disconnect-confirm");
+        nu::Dialog::new("disconnect")
+            .open(true)
+            .width(460.0)
+            .title(format!("Disconnect {}?", s.workspace_name()))
+            .description("This removes the saved token from this computer. Unsubmitted drafts are kept locally.")
+            .body(remove)
+            .on_close(|s: &mut App| s.disconnect_prompt = None)
+            .action(cancel)
+            .action(confirm)
+            .build(&look.t, &mut layer);
+    }
+    crate::notifications::draw(s, &look, &mut layer);
+    crate::saves::dialog(s, &look, &mut layer);
     let mut root = el().key("window").w_full().h_full().child(shell);
     if alpha < 1.0 && cfg!(target_os = "macos") {
         root = root.system_material(SystemMaterial::Sidebar);
     }
-    rune_kit::root(root, layer)
+    crate::ui::window(s.icon_style, root, layer)
 }
 
 pub fn page_icon(ic: &PageIcon, kind: Kind, size: f32, look: &Look) -> El {
@@ -355,11 +464,28 @@ fn sidebar(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
         .header(
             SidebarRow::new("Search")
                 .icon(&icons::SEARCH)
-                .detail(shortcut("K"))
+                .detail(crate::SEARCH.label())
                 .on_select(|s: &mut App, tx: &mut Tx| s.open_palette(tx))
                 .build(k)
                 .key("nav-search"),
         );
+    if s.is_local() && !s.items.is_empty() {
+        sb = sb
+            .header(
+                SidebarRow::new("New page")
+                    .icon(&icons::FILE_PLUS)
+                    .on_select(App::new_local_page)
+                    .build(k)
+                    .key("local-new-page"),
+            )
+            .header(
+                SidebarRow::new("New database")
+                    .icon(&icons::DATABASE)
+                    .on_select(App::new_local_database)
+                    .build(k)
+                    .key("local-new-database"),
+            );
+    }
     match &s.sync {
         Sync::Loading if s.items.is_empty() => {
             sb = sb.child(
@@ -381,24 +507,25 @@ fn sidebar(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
                     .gap(10.0)
                     .child(text(e.clone()).font(k.ty.ui).color(look.muted()).wrap())
                     .child(
-                        row()
+                        col()
+                            .w_full()
                             .gap(8.0)
                             .child(
                                 nu::Button::new("Try again")
+                                    .icon(&icons::REFRESH)
                                     .variant(nu::ButtonVariant::Outline)
                                     .on_press(|s: &mut App| s.reload())
                                     .build(&look.t)
                                     .key("nav-retry"),
                             )
-                            .children((s.token_source == Some(crate::TokenSource::Vault)).then(
-                                || {
-                                    nu::Button::new("Use another token")
-                                        .variant(nu::ButtonVariant::Ghost)
-                                        .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_connect(tx))
-                                        .build(&look.t)
-                                        .key("nav-reconnect")
-                                },
-                            )),
+                            .children(s.token_source.is_some().then(|| {
+                                nu::Button::new("Use another token")
+                                    .icon(&icons::LINK)
+                                    .variant(nu::ButtonVariant::Ghost)
+                                    .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_connect(tx))
+                                    .build(&look.t)
+                                    .key("nav-reconnect")
+                            })),
                     ),
             );
         }
@@ -411,11 +538,11 @@ fn sidebar(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
                         .rows(favorites),
                 );
                 let mut rows = Vec::new();
-                tree_rows(s, None, 0, look, &mut rows);
+                tree_rows(s, look, &mut rows);
                 sb = sb.section(SidebarSection::new("Pages").key("pages").rows(rows));
             } else {
                 let mut rows = Vec::new();
-                tree_rows(s, None, 0, look, &mut rows);
+                tree_rows(s, look, &mut rows);
                 for r in rows {
                     sb = sb.child(r);
                 }
@@ -423,76 +550,23 @@ fn sidebar(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
         }
     }
     let mut footer = col().key("nav-footer").w_full().gap(6.0);
-    match &s.update {
-        Update::Ready(v) => {
-            footer = footer.child(
-                SidebarRow::new("Restart to update")
-                    .icon(&icons::REFRESH)
-                    .detail(v.clone())
-                    .on_select(|_: &mut App, tx: &mut Tx| tx.relaunch())
-                    .build(k)
-                    .key("update-restart"),
-            );
-        }
-        Update::Available(r) => {
-            footer = footer.child(
-                SidebarRow::new("Update available")
-                    .icon(&icons::DOWNLOAD)
-                    .detail(r.version.clone())
-                    .on_select(|s: &mut App, _: &mut Tx| s.install_update())
-                    .build(k)
-                    .key("update-install"),
-            );
-        }
-        Update::Installing(v) => {
-            footer = footer.child(
-                row()
-                    .key("update-installing")
-                    .w_full()
-                    .h(32.0)
-                    .px(10.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(nu::AgentSpinner::new().size(14.0).build(&look.t))
-                    .child(
-                        text(format!("Updating to {v}"))
-                            .font(k.ty.ui)
-                            .color(look.muted()),
-                    ),
-            );
-        }
-        _ => {}
-    }
-    if s.sync == Sync::Demo {
+    if s.needs_reconnect() && !s.items.is_empty() {
         footer = footer
             .child(
-                text("This is a demo workspace.")
-                    .key("demo-note")
-                    .font(k.ty.small)
-                    .color(look.faint())
+                text("Connection expired. Saved pages are read-only.")
+                    .font(k.ty.ui)
+                    .color(look.text())
                     .wrap()
                     .px(10.0),
             )
             .child(
-                SidebarRow::new("Connect Notion")
+                nu::Button::new("Reconnect")
                     .icon(&icons::LINK)
-                    .on_select(|s: &mut App, tx: &mut Tx| s.open_connect(tx))
-                    .build(k)
-                    .key("connect-row"),
+                    .variant(nu::ButtonVariant::Outline)
+                    .on_press_tx(App::open_connect)
+                    .build(&look.t)
+                    .key("nav-reconnect"),
             );
-    } else if let Some(n) = s.waiting_writes() {
-        footer = footer.child(
-            text(if n == 1 {
-                "Offline. 1 change saves when Notion is back.".to_owned()
-            } else {
-                format!("Offline. {n} changes save when Notion is back.")
-            })
-            .key("offline-note")
-            .font(k.ty.small)
-            .color(look.faint())
-            .wrap()
-            .px(10.0),
-        );
     } else if s.offline {
         footer = footer.child(
             text("Offline. Showing the saved copy.")
@@ -523,6 +597,13 @@ fn sidebar(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
     let open = s.menu == Some(MenuAt::Account);
     let trigger = SidebarRow::new(name)
         .avatar(avatar)
+        .trailing(
+            row().size(24.0, 24.0).center().child(
+                icon(&icons::CHEVRON_UP_DOWN, 14.0)
+                    .color(look.muted())
+                    .a11y_hidden(),
+            ),
+        )
         .height(36.0)
         .on_select(move |s: &mut App, _: &mut Tx| {
             s.menu = if open { None } else { Some(MenuAt::Account) }
@@ -534,23 +615,24 @@ fn sidebar(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
         .trigger(trigger)
         .open(open)
         .placement(Placement::TopStart)
-        .width(270.0)
+        .width(292.0 + 100.0 * (look.scale - 1.0).clamp(0.0, 0.5))
         .on_close(|s: &mut App| s.menu = None)
         .item(
             nu::DropdownMenuItem::new("menu-settings", "Settings")
                 .icon(&icons::SETTINGS)
-                .shortcut(shortcut(","))
+                .shortcut(crate::SETTINGS.label())
                 .on_select(|s: &mut App| s.open_settings()),
         )
         .item(
             nu::DropdownMenuItem::new("menu-translucent", "Translucent window")
+                .icon(&icons::LAYERS)
                 .checkbox(s.translucent)
                 .on_select(|s: &mut App| s.toggle_translucent()),
         )
         .item(
             nu::DropdownMenuItem::new("menu-reload", "Reload")
-                .icon(&icons::ARROW_RETURN)
-                .shortcut(shortcut("R"))
+                .icon(&icons::REFRESH)
+                .shortcut(crate::RELOAD.label())
                 .on_select(|s: &mut App| s.reload()),
         )
         .separator()
@@ -560,37 +642,36 @@ fn sidebar(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
                 match &s.update {
                     Update::Checking => "Checking for updates…".to_owned(),
                     Update::Installing(v) => format!("Updating to {v}…"),
-                    Update::Ready(v) => format!("{v} is ready: restart to use it"),
-                    Update::Failed(_) => "Updates: try again".to_owned(),
+                    Update::Available(r) => format!("Install update {}", r.version),
+                    Update::Ready(v) => format!("Restart to use {v}"),
+                    Update::Failed(_) => "Check for updates again".to_owned(),
                     _ => format!("Check for updates ({})", crate::updater::VERSION),
                 },
             )
-            .icon(&icons::DOWNLOAD)
-            .on_select_tx(|s: &mut App, tx: &mut Tx| s.check_for_updates(tx.clock())),
+            .icon(if matches!(s.update, Update::Ready(_)) {
+                &icons::REFRESH
+            } else {
+                &icons::DOWNLOAD
+            })
+            .disabled(matches!(s.update, Update::Checking | Update::Installing(_)))
+            .on_select_tx(|s: &mut App, tx: &mut Tx| match s.update {
+                Update::Available(_) => s.install_update(),
+                Update::Ready(_) => s.restart(tx),
+                _ => s.check_for_updates(tx.clock()),
+            }),
         )
         .item(
             nu::DropdownMenuItem::new("menu-auto-update", "Install updates automatically")
+                .icon(&icons::SETTINGS_SYNC)
                 .checkbox(s.auto_update)
                 .on_select(|s: &mut App| s.toggle_auto_update()),
         )
-        .separator()
-        .item(
+        .items((!s.is_local()).then(|| {
             nu::DropdownMenuItem::new("menu-notion", "Open Notion")
                 .icon(&icons::EXTERNAL_LINK)
-                .on_select_tx(|s: &mut App, tx: &mut Tx| {
-                    s.follow_link("https://www.notion.so", tx)
-                }),
-        );
-    let menu = if s.sync == Sync::Demo {
-        menu.item(
-            nu::DropdownMenuItem::new("menu-connect", "Connect Notion…")
-                .icon(&icons::LINK)
-                .on_select_tx(|s: &mut App, tx: &mut Tx| s.open_connect(tx)),
-        )
-    } else {
-        menu
-    };
-    let menu = menu.build(&look.t, layer);
+                .on_select_tx(|s: &mut App, tx: &mut Tx| s.follow_link("https://www.notion.so", tx))
+        }));
+    let menu = crate::ui::dropdown(menu, look, layer).w_full();
     footer = footer.child(menu);
     let body = sb.footer(footer).build(k);
     let at = match &s.menu {
@@ -604,7 +685,7 @@ fn sidebar(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
     let mut menu = nu::DropdownMenu::new("nav-menu")
         .label("Page")
         .on_close(|s: &mut App| s.menu = None)
-        .width(220.0);
+        .width(242.0 + 72.0 * (look.scale - 1.0).clamp(0.0, 0.5));
     if let Some(id) = target.clone() {
         let kind = s.kind_of(&id);
         let (a, b, c, d) = (id.clone(), id.clone(), id.clone(), id.clone());
@@ -618,7 +699,12 @@ fn sidebar(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
                         "New page inside"
                     },
                 )
-                .icon(&icons::PLUS)
+                .icon(if kind == Kind::Database {
+                    &icons::ROW_ADD
+                } else {
+                    &icons::FILE_PLUS
+                })
+                .disabled(s.read_only(&id))
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                     let parent = if kind == Kind::Database {
                         Parent::Database(a.clone())
@@ -630,15 +716,13 @@ fn sidebar(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
                 }),
             )
             .item(
-                nu::DropdownMenuItem::new("nav-rename", "Rename").on_select_tx(
-                    move |s: &mut App, tx: &mut Tx| {
+                nu::DropdownMenuItem::new("nav-rename", "Rename")
+                    .icon(&icons::EDIT)
+                    .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                         s.navigate(&b, true);
                         s.menu = None;
-                        if s.docs.contains_key(&b) {
-                            s.start_title_edit(tx);
-                        }
-                    },
-                ),
+                        s.start_title_edit(tx);
+                    }),
             )
             .item({
                 let f = id.clone();
@@ -650,7 +734,11 @@ fn sidebar(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
                         "Add to Favorites"
                     },
                 )
-                .icon(&icons::STAR)
+                .icon(if s.is_favorite(&id) {
+                    &icons::STAR_OFF
+                } else {
+                    &icons::STAR
+                })
                 .on_select(move |s: &mut App| s.toggle_favorite(&f))
             })
             .items((kind == Kind::Page).then(|| {
@@ -708,7 +796,20 @@ fn workspace_switcher(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
     let trigger = SidebarRow::new(name.clone())
         .avatar(workspace_tile(&name, look))
         .title_style(k.ty.ui_medium)
-        .trailing(icon(&icons::CHEVRON_DOWN, 14.0).color(look.faint()))
+        .trailing(
+            row().size(24.0, 24.0).center().child(
+                icon(
+                    if open {
+                        &icons::CHEVRON_UP
+                    } else {
+                        &icons::CHEVRON_DOWN
+                    },
+                    14.0,
+                )
+                .color(look.muted())
+                .a11y_hidden(),
+            ),
+        )
         .on_select(move |s: &mut App, _: &mut Tx| {
             s.menu = if open { None } else { Some(MenuAt::Workspace) }
         })
@@ -722,41 +823,57 @@ fn workspace_switcher(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
         .width(240.0)
         .on_close(|s: &mut App| s.menu = None);
     if open {
-        let live = s.sync != Sync::Demo;
         for (id, ws) in &s.workspaces {
             let target = id.clone();
             menu = menu.item(
                 nu::DropdownMenuItem::new(format!("ws-{id}"), ws.clone())
-                    .checkbox(live && s.workspace.as_deref() == Some(id.as_str()))
+                    .icon(&icons::APPS)
+                    .checkbox(s.workspace.as_deref() == Some(id.as_str()))
                     .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                         s.switch_workspace(&target, tx.clock())
                     }),
             );
         }
-        if !s.workspaces.is_empty() {
-            menu = menu.separator();
+        menu = menu
+            .item(
+                nu::DropdownMenuItem::new("ws-local", "Local workspace")
+                    .icon(&icons::DATABASE)
+                    .checkbox(s.is_local())
+                    .on_select(|s: &mut App| s.open_local()),
+            )
+            .separator();
+        if s.is_local() {
+            menu = menu.item(
+                nu::DropdownMenuItem::new("ws-close-local", "Close local workspace")
+                    .icon(&icons::X)
+                    .on_select_tx(|s: &mut App, tx: &mut Tx| s.close_local(tx.clock())),
+            );
         }
         menu = menu.item(
             nu::DropdownMenuItem::new(
                 "ws-add",
-                if live || !s.workspaces.is_empty() {
-                    "Add a workspace…"
-                } else {
+                if s.is_local() {
                     "Connect Notion…"
+                } else {
+                    "Add a workspace…"
                 },
             )
             .icon(&icons::PLUS)
             .on_select_tx(|s: &mut App, tx: &mut Tx| s.open_connect(tx)),
         );
-        if live && s.token_source == Some(crate::TokenSource::Vault) {
+        if s.token_source == Some(crate::TokenSource::Vault) {
             menu = menu.item(
                 nu::DropdownMenuItem::new("menu-disconnect", format!("Disconnect {name}"))
+                    .icon(&icons::UNLINK)
                     .destructive()
-                    .on_select_tx(|s: &mut App, tx: &mut Tx| s.disconnect(tx.clock())),
+                    .on_select(|s: &mut App| {
+                        s.menu = None;
+                        s.disconnect_prompt = Some(false);
+                    }),
             );
         }
     }
-    menu.build(&look.t, layer)
+    crate::ui::dropdown(menu, look, layer).w_full()
 }
 
 /// The ⋯ on a sidebar row under the pointer (or whose menu is open): the row's menu, as a
@@ -823,12 +940,47 @@ fn favorite_rows(s: &App, look: &Look) -> Vec<El> {
         .collect()
 }
 
-fn tree_rows(s: &App, parent: Option<&str>, depth: u8, look: &Look, out: &mut Vec<El>) {
+fn tree_rows(s: &App, look: &Look, out: &mut Vec<El>) {
+    // Index once. Walking the visible tree iteratively lets deeply nested pages
+    // stay reachable without growing the call stack or pushing their labels away.
+    use std::collections::{HashMap, HashSet};
     let k = &look.k;
-    for item in s.children_of(parent) {
+    let known: HashSet<_> = s.items.iter().map(|i| i.id.as_str()).collect();
+    let mut children: HashMap<Option<&str>, Vec<&crate::Item>> = HashMap::new();
+    for item in &s.items {
+        let parent = match &item.parent {
+            Parent::Database(_) => continue,
+            Parent::Page(id) if known.contains(id.as_str()) => Some(id.as_str()),
+            _ => None,
+        };
+        children.entry(parent).or_default().push(item);
+    }
+    let mut stack = Vec::new();
+    let mut visited = HashSet::new();
+    fn push<'a>(
+        children: &mut HashMap<Option<&'a str>, Vec<&'a crate::Item>>,
+        parent: Option<&'a str>,
+        depth: u8,
+        stack: &mut Vec<(&'a crate::Item, u8)>,
+    ) {
+        if let Some(mut rows) = children.remove(&parent) {
+            rows.sort_by(|a, b| {
+                rune_kit::natural_cmp(
+                    &b.title_or_untitled().to_lowercase(),
+                    &a.title_or_untitled().to_lowercase(),
+                )
+            });
+            stack.extend(rows.into_iter().map(|r| (r, depth)));
+        }
+    }
+    push(&mut children, None, 0, &mut stack);
+    while let Some((item, depth)) = stack.pop() {
+        if !visited.insert(&item.id) {
+            continue;
+        }
         let id = item.id.clone();
         let open = s.expanded.contains(&id);
-        let kids = s.has_children(&id);
+        let kids = children.contains_key(&Some(item.id.as_str()));
         let mut r = SidebarRow::new(item.title_or_untitled())
             .avatar(page_icon(&item.icon, item.kind, 16.0, look))
             .depth(depth)
@@ -864,19 +1016,24 @@ fn tree_rows(s: &App, parent: Option<&str>, depth: u8, look: &Look, out: &mut Ve
             r.build(k).key(format!("nav-{}", item.id)),
             &id,
         ));
-        if kids && open && depth < 6 {
-            tree_rows(s, Some(&item.id), depth + 1, look, out);
+        if kids && open {
+            push(
+                &mut children,
+                Some(item.id.as_str()),
+                (depth + 1).min(6),
+                &mut stack,
+            );
         }
     }
 }
 
-fn toolbar(s: &App, look: &Look, layer: &mut Vec<El>, tabs_width: Option<f32>) -> Toolbar {
+fn toolbar(s: &App, look: &Look, layer: &mut Vec<El>, tabs_width: f32) -> Toolbar {
     let nav = row()
         .key("history")
         .gap(2.0)
         .child(tip(
             "Back",
-            &shortcut("["),
+            &crate::BACK.label(),
             nu::Button::icon_only(&icons::CHEVRON_LEFT, "Back")
                 .variant(nu::ButtonVariant::GhostMuted)
                 .disabled(s.back.is_empty())
@@ -888,7 +1045,7 @@ fn toolbar(s: &App, look: &Look, layer: &mut Vec<El>, tabs_width: Option<f32>) -
         ))
         .child(tip(
             "Forward",
-            &shortcut("]"),
+            &crate::FORWARD.label(),
             nu::Button::icon_only(&icons::CHEVRON_RIGHT, "Forward")
                 .variant(nu::ButtonVariant::GhostMuted)
                 .disabled(s.forward.is_empty())
@@ -898,9 +1055,16 @@ fn toolbar(s: &App, look: &Look, layer: &mut Vec<El>, tabs_width: Option<f32>) -
             look,
             layer,
         ));
-    let tabs = tab_strip(s, look, tabs_width, layer);
+    let busy = s.load == Load::Loading || (s.sync == Sync::Loading && !s.items.is_empty());
+    let show_spinner = busy && tabs_width >= 132.0;
+    let tabs = tab_strip(
+        s,
+        look,
+        tabs_width - if show_spinner { 34.0 } else { 0.0 },
+        layer,
+    );
     let mut trailing = row().key("toolbar-actions").gap(4.0).center_y();
-    if s.load == Load::Loading || (s.sync == Sync::Loading && !s.items.is_empty()) {
+    if show_spinner {
         trailing = trailing.child(
             row()
                 .key("busy")
@@ -922,7 +1086,7 @@ fn toolbar(s: &App, look: &Look, layer: &mut Vec<El>, tabs_width: Option<f32>) -
         };
         trailing = trailing.child(tip(
             label,
-            &shortcut("Shift M"),
+            &crate::COMMENTS.label(),
             nu::Button::icon_only(&icons::COMMENT, label)
                 .variant(nu::ButtonVariant::GhostMuted)
                 .on_press(|s: &mut App| s.toggle_comments())
@@ -950,7 +1114,7 @@ fn toolbar(s: &App, look: &Look, layer: &mut Vec<El>, tabs_width: Option<f32>) -
         .trigger(more)
         .open(open)
         .placement(Placement::BottomEnd)
-        .width(230.0)
+        .width(246.0 + 80.0 * (look.scale - 1.0).clamp(0.0, 0.5))
         .on_close(|s: &mut App| s.menu = None)
         .item(
             nu::DropdownMenuItem::new(
@@ -961,48 +1125,66 @@ fn toolbar(s: &App, look: &Look, layer: &mut Vec<El>, tabs_width: Option<f32>) -
                     "New page inside"
                 },
             )
-            .icon(&icons::PLUS)
-            .shortcut(shortcut("N"))
+            .icon(if kind == Kind::Database {
+                &icons::ROW_ADD
+            } else {
+                &icons::FILE_PLUS
+            })
+            .disabled(s.locked())
+            .shortcut(crate::NEW_PAGE.label())
             .on_select_tx(|s: &mut App, tx: &mut Tx| s.new_page(tx)),
         )
         .item(
             nu::DropdownMenuItem::new("page-rename", "Rename")
+                .icon(&icons::EDIT)
+                .disabled(s.locked())
                 .on_select_tx(|s: &mut App, tx: &mut Tx| s.start_title_edit(tx)),
         )
         .items((kind == Kind::Page).then(|| {
             let id = cur.clone();
             nu::DropdownMenuItem::new("page-move", "Move to…")
+                .disabled(s.locked())
                 .icon(&icons::ARROW_MOVE)
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| s.open_move(&id, tx))
         }))
         .separator()
         .items((kind == Kind::Page).then(|| {
             nu::DropdownMenuItem::new("page-font-default", "Default font")
+                .icon(&icons::FONT)
                 .checkbox(s.current_look().font == crate::style::Font::Default)
                 .on_select(|s: &mut App| s.restyle(|l| l.font = crate::style::Font::Default))
         }))
         .items((kind == Kind::Page).then(|| {
             nu::DropdownMenuItem::new("page-font-serif", "Serif")
+                .icon(&icons::FONT_2)
                 .checkbox(s.current_look().font == crate::style::Font::Serif)
                 .on_select(|s: &mut App| s.restyle(|l| l.font = crate::style::Font::Serif))
         }))
         .items((kind == Kind::Page).then(|| {
             nu::DropdownMenuItem::new("page-font-mono", "Mono")
+                .icon(&icons::TERMINAL)
                 .checkbox(s.current_look().font == crate::style::Font::Mono)
                 .on_select(|s: &mut App| s.restyle(|l| l.font = crate::style::Font::Mono))
         }))
         .items((kind == Kind::Page).then(|| {
             nu::DropdownMenuItem::new("page-small", "Small text")
+                .icon(&icons::FONT_SIZE_DOWN)
                 .checkbox(s.current_look().small)
                 .on_select(|s: &mut App| s.restyle(|l| l.small = !l.small))
         }))
         .items((kind == Kind::Page).then(|| {
             nu::DropdownMenuItem::new("page-wide", "Full width")
+                .icon(&icons::ARROWS_EXPAND_HORIZONTAL)
                 .checkbox(s.current_look().wide)
                 .on_select(|s: &mut App| s.restyle(|l| l.wide = !l.wide))
         }))
         .items((kind == Kind::Page).then(|| {
             nu::DropdownMenuItem::new("page-lock", "Lock page")
+                .icon(if s.current_look().locked {
+                    &icons::LOCK_OPEN
+                } else {
+                    &icons::LOCK
+                })
                 .checkbox(s.current_look().locked)
                 .on_select(|s: &mut App| s.restyle(|l| l.locked = !l.locked))
         }))
@@ -1017,7 +1199,11 @@ fn toolbar(s: &App, look: &Look, layer: &mut Vec<El>, tabs_width: Option<f32>) -
                     "Add to Favorites"
                 },
             )
-            .icon(&icons::STAR)
+            .icon(if s.is_favorite(&id) {
+                &icons::STAR_OFF
+            } else {
+                &icons::STAR
+            })
             .on_select(move |s: &mut App| s.toggle_favorite(&id))
         })
         .items(
@@ -1025,6 +1211,7 @@ fn toolbar(s: &App, look: &Look, layer: &mut Vec<El>, tabs_width: Option<f32>) -
                 .filter(|d| d.icon != crate::notion::Icon::None && !s.locked())
                 .map(|_| {
                     nu::DropdownMenuItem::new("page-remove-icon", "Remove icon")
+                        .icon(&icons::EMOJI_SMILE)
                         .on_select(|s: &mut App| s.set_icon(None))
                 }),
         )
@@ -1035,10 +1222,10 @@ fn toolbar(s: &App, look: &Look, layer: &mut Vec<El>, tabs_width: Option<f32>) -
         )
         .item(
             nu::DropdownMenuItem::new("page-markdown", "Copy as Markdown")
-                .icon(&icons::COPY)
+                .icon(&icons::CLIPBOARD_TEXT)
                 .on_select_tx(|s: &mut App, tx: &mut Tx| s.copy_markdown(tx)),
         )
-        .item(
+        .items((!s.is_local()).then(|| {
             nu::DropdownMenuItem::new("page-open", "Open in Notion")
                 .icon(&icons::EXTERNAL_LINK)
                 .on_select_tx(move |s: &mut App, tx: &mut Tx| {
@@ -1052,38 +1239,38 @@ fn toolbar(s: &App, look: &Look, layer: &mut Vec<El>, tabs_width: Option<f32>) -
                         s.menu = None;
                         let _ = tx.open_url(&url);
                     }
-                }),
-        )
+                })
+        }))
         .item(
             nu::DropdownMenuItem::new("page-reload", "Reload")
-                .shortcut(shortcut("R"))
+                .icon(&icons::REFRESH)
+                .shortcut(crate::RELOAD.label())
                 .on_select(move |s: &mut App| {
                     let _ = &c;
                     s.reload();
                 }),
         );
     let has_cover = s.docs.get(&cur).is_some_and(|d| d.cover.is_some());
-    let menu = if has_cover {
+    let menu = if has_cover && !s.locked() {
         menu.item(
             nu::DropdownMenuItem::new("page-cover", "Remove cover")
+                .icon(&icons::IMAGE_OFF)
                 .on_select(|s: &mut App| s.remove_cover()),
         )
     } else {
         menu
     };
-    let menu = menu
-        .separator()
-        .item(
-            nu::DropdownMenuItem::new("page-trash", "Move to trash")
-                .icon(&icons::TRASH)
-                .destructive()
-                .on_select(move |s: &mut App| {
-                    let _ = &d;
-                    s.ask_trash(&e);
-                }),
-        )
-        .build(&look.t, layer);
-    trailing = trailing.child(menu);
+    let menu = menu.separator().item(
+        nu::DropdownMenuItem::new("page-trash", "Move to trash")
+            .disabled(s.locked())
+            .icon(&icons::TRASH)
+            .destructive()
+            .on_select(move |s: &mut App| {
+                let _ = &d;
+                s.ask_trash(&e);
+            }),
+    );
+    trailing = trailing.child(crate::ui::dropdown(menu, look, layer));
     Toolbar::new()
         .leading(row().gap(8.0).center_y().min_w(0.0).child(nav).child(tabs))
         .trailing(trailing)
@@ -1108,7 +1295,11 @@ fn crumbs(s: &App, look: &Look) -> El {
                         .role("link")
                         .on_press(move |s: &mut App| s.navigate(&id, true)),
                 )
-                .child(text("/").font(k.ty.ui).color(look.faint()));
+                .child(
+                    icon(&icons::CHEVRON_RIGHT, 14.0)
+                        .color(look.faint())
+                        .a11y_hidden(),
+                );
         }
         let title = s
             .docs
@@ -1134,11 +1325,11 @@ fn crumbs(s: &App, look: &Look) -> El {
 
 /// The tab bar: a tab per open page, the open one filled, each closing from its × under the
 /// pointer (while there's more than one), and + to start a new page in a new tab.
-fn tab_strip(s: &App, look: &Look, width: Option<f32>, layer: &mut Vec<El>) -> El {
+fn tab_strip(s: &App, look: &Look, width: f32, layer: &mut Vec<El>) -> El {
     let k = &look.k;
     let n = s.tabs.list.len();
-    let room = width.unwrap_or(600.0) - 40.0;
-    let tab_w = (room / n as f32 - 2.0).clamp(72.0, 200.0);
+    let room = width - 36.0;
+    let tab_w = (room / n as f32 - 2.0).clamp(72.0, 200.0).min(room - 2.0);
     let mut strip = row().key("tabs").gap(2.0).center_y().min_w(0.0).shrink();
     for (i, t) in s.tabs.list.iter().enumerate() {
         let active = i == s.tabs.active;
@@ -1171,7 +1362,10 @@ fn tab_strip(s: &App, look: &Look, width: Option<f32>, layer: &mut Vec<El>) -> E
             .role("tab")
             .label(s.tab_title(i))
             .focus_selected(active)
-            .child(page_icon(&glyph, kind, 16.0, look))
+            .children(
+                (tab_w >= 90.0 && glyph != PageIcon::None)
+                    .then(|| page_icon(&glyph, kind, 16.0, look)),
+            )
             .child(
                 text(s.tab_title(i))
                     .font(k.ty.ui)
@@ -1206,9 +1400,17 @@ fn tab_strip(s: &App, look: &Look, width: Option<f32>, layer: &mut Vec<El>) -> E
         }
         strip = strip.child(tab);
     }
+    let strip = if n as f32 * (tab_w + 2.0) > room {
+        row()
+            .gap(2.0)
+            .center_y()
+            .child(col().w(room).child(strip).scroll_x())
+    } else {
+        strip
+    };
     strip.child(tip(
         "New tab",
-        &shortcut("T"),
+        &crate::NEW_TAB.label(),
         nu::Button::icon_only(&icons::PLUS, "New page in a new tab")
             .variant(nu::ButtonVariant::GhostMuted)
             .on_press_tx(|s: &mut App, tx: &mut Tx| s.new_tab_page(tx))
@@ -1225,13 +1427,14 @@ fn tip(label: &str, keys: &str, trigger: El, look: &Look, layer: &mut Vec<El>) -
         format!("tip-{}", label.to_lowercase().replace(' ', "-")),
         label,
     )
+    .side(nu::TooltipSide::Bottom)
     .kbd(keys)
-    .trigger(trigger)
+    .describe_trigger(false)
+    .trigger(trigger.description(keys.to_owned()))
     .build(&look.t, layer)
 }
 
 fn main_panel(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
-    let k = &look.k;
     let doc = s.current.as_deref().and_then(|c| s.docs.get(c));
     let body = match (doc, &s.load, &s.sync) {
         (Some(d), _, _) => match &d.body {
@@ -1242,6 +1445,71 @@ fn main_panel(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
         },
         (None, Load::Failed(e), _) => problem(e, look),
         (None, _, Sync::Failed(e)) => problem(e, look),
+        (None, _, Sync::Ready) if s.is_local() => {
+            let page = nu::Button::new("New page")
+                .icon(&icons::FILE_PLUS)
+                .on_press_tx(App::new_local_page)
+                .build(&look.t)
+                .key("local-new-page");
+            let db = nu::Button::new("New database")
+                .icon(&icons::DATABASE)
+                .variant(nu::ButtonVariant::Outline)
+                .on_press_tx(App::new_local_database)
+                .build(&look.t)
+                .key("local-new-database");
+            let actions = if look.panel_width < 480. && look.scale > 1.2 {
+                col()
+            } else {
+                row()
+            };
+            let caption = if s.local.as_ref().is_some_and(|l| l.cloud.enabled()) {
+                "Sync is on for this workspace."
+            } else {
+                "Saved here unless you turn on sync."
+            };
+            col().key("local-empty").w_full().h_full().center().child(
+                col()
+                    .w((look.panel_width - 60.).clamp(210., 404.))
+                    .gap(12.)
+                    .items_center()
+                    .child(
+                        text("Your local workspace")
+                            .font(look.style(23., 30., 600.))
+                            .color(look.text())
+                            .wrap(),
+                    )
+                    .child(
+                        text(caption)
+                            .font(look.style(14., 21., 400.))
+                            .color(look.muted())
+                            .wrap(),
+                    )
+                    .child(actions.pt(6.).gap(8.).child(page).child(db)),
+            )
+        }
+        (None, _, Sync::Ready) if s.current.is_none() => {
+            let reload = nu::Button::new("Reload")
+                .icon(&icons::REFRESH)
+                .on_press(App::reload)
+                .build(&look.t)
+                .key("empty-reload");
+            let title = text("No shared pages yet")
+                .font(look.style(23.0, 30.0, 550.0))
+                .color(look.text())
+                .wrap();
+            let help = text("In Notion, open a page and choose ••• → Connections. Add your integration, then reload here.")
+                .font(look.body())
+                .wrap()
+                .color(look.muted());
+            reading_column(
+                col()
+                    .key("no-shared-pages")
+                    .gap(12.0)
+                    .child(title)
+                    .child(help)
+                    .child(row().child(reload)),
+            )
+        }
         (None, _, _) => reading_column(
             col()
                 .key("doc-loading")
@@ -1265,72 +1533,20 @@ fn main_panel(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
             row()
                 .key("page-bar")
                 .w_full()
-                .h(34.0)
-                .px(16.0)
+                .h((20.0 * look.scale + 12.0).max(34.0))
+                .px(
+                    if doc.is_some_and(|d| matches!(d.body, Body::Database { .. })) {
+                        (look.panel_width - crate::database::content_width(look)) / 2.0
+                    } else {
+                        (look.panel_width - look.reading_width(s.current_look().wide)) / 2.0
+                    },
+                )
                 .center_y()
                 .shrink_by(0.0)
                 .child(crumbs(s, look)),
         );
     }
-    let mut panel = panel.child(col().w_full().grow(1.0).min_h(0.0).child(body));
-    if let Some(t) = &s.trashed {
-        panel = panel.child(
-            row()
-                .key("undo-trash")
-                .w_full()
-                .px(24.0)
-                .py(6.0)
-                .gap(8.0)
-                .center_y()
-                .border_sides([1.0, 0.0, 0.0, 0.0], look.line())
-                .child(icon(&icons::TRASH, 14.0).color(look.muted()))
-                .child(
-                    text(format!("Moved “{}” to the trash", t.title))
-                        .font(k.ty.ui)
-                        .color(look.muted())
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    nu::Button::new("Undo")
-                        .variant(nu::ButtonVariant::Ghost)
-                        .on_press(|s: &mut App| s.undo_trash())
-                        .build(&look.t)
-                        .key("undo"),
-                ),
-        );
-    }
-    if let Some((msg, _)) = &s.notice {
-        panel = panel.child(
-            row()
-                .key("notice")
-                .w_full()
-                .px(24.0)
-                .py(8.0)
-                .gap(8.0)
-                .center_y()
-                .border_sides([1.0, 0.0, 0.0, 0.0], look.line())
-                .child(icon(&icons::ALERT_TRIANGLE, 14.0).color(look.tint(Tint::Red)))
-                .child(
-                    text(msg.clone())
-                        .font(k.ty.ui)
-                        .color(look.muted())
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    nu::Button::icon_only(&icons::X, "Dismiss")
-                        .variant(nu::ButtonVariant::GhostMuted)
-                        .size(nu::ButtonSize::Xs)
-                        .on_press(|s: &mut App| s.notice = None)
-                        .build(&look.t)
-                        .key("notice-close"),
-                ),
-        );
-    }
-    panel
+    panel.child(col().w_full().grow(1.0).min_h(0.0).child(body))
 }
 
 /// The centred, scrolling reading column every page sits in, under an optional full-width band.
@@ -1387,6 +1603,7 @@ fn problem(msg: &str, look: &Look) -> El {
             .child(
                 row().pt(4.0).child(
                     nu::Button::new("Try again")
+                        .icon(&icons::REFRESH)
                         .variant(nu::ButtonVariant::Outline)
                         .on_press(|s: &mut App| s.reload())
                         .build(&look.t)
@@ -1432,23 +1649,31 @@ fn comments_pane(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
             }
         }
     }
-    let composer = col()
+    let field = nu::Textarea::new(&s.comment_draft)
+        .rows(1, 6)
+        .min_height(40.0)
+        .return_submits(true)
+        .placeholder("Add a comment…")
+        .label("Add a comment")
+        .on_edit(|s: &mut App| &mut s.comment_draft)
+        .on_submit(|s: &mut App, tx: &mut Tx| s.send_comment(tx.clock()))
+        .build(&look.t)
+        .key("comment-draft");
+    let send = nu::Button::icon_only(&icons::SEND, "Send comment")
+        .disabled(s.comment_draft.text.trim().is_empty() || s.workspace_read_only())
+        .on_press_tx(|s: &mut App, tx: &mut Tx| s.send_comment(tx.clock()))
+        .build(&look.t)
+        .key("comment-send");
+    let composer = row()
         .key("comment-composer")
         .w_full()
-        .padding(12.0)
+        .gap(8.0)
+        .center_y()
+        .px(16.0)
+        .py(12.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], look.line())
-        .child(
-            nu::Textarea::new(&s.comment_draft)
-                .rows(1, 6)
-                .min_height(40.0)
-                .return_submits(true)
-                .placeholder("Add a comment…")
-                .label("Add a comment")
-                .on_edit(|s: &mut App| &mut s.comment_draft)
-                .on_submit(|s: &mut App, tx: &mut Tx| s.send_comment(tx.clock()))
-                .build(&look.t)
-                .key("comment-draft"),
-        );
+        .child(col().grow(1.0).min_w(0.0).child(field))
+        .child(send);
     col()
         .key("comments")
         .w_full()
@@ -1457,18 +1682,18 @@ fn comments_pane(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
         .child(
             row()
                 .w_full()
-                .h(48.0)
+                .key("comments-header")
+                .h((20.0 * look.scale + 24.0).max(48.0))
                 .px(16.0)
                 .gap(8.0)
                 .center_y()
                 .child(
-                    text(if s.comment_on.is_some() {
-                        "Comments on a block"
-                    } else {
-                        "Comments"
-                    })
-                    .font(k.ty.ui_medium)
-                    .color(look.text()),
+                    text("Comments")
+                        .font(k.ty.ui_medium)
+                        .color(look.text())
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate(),
                 )
                 .child(spacer())
                 .children(s.comment_on.is_some().then(|| {
@@ -1482,9 +1707,23 @@ fn comments_pane(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
                         .cursor(Cursor::Pointer)
                         .role("button")
                         .label("The page's comments")
+                        .gap(4.0)
+                        .child(
+                            icon(&icons::ARROW_LEFT, 14.0)
+                                .color(look.icon())
+                                .a11y_hidden(),
+                        )
                         .child(text("Page").font(k.ty.small).color(look.muted()))
                         .on_press(|s: &mut App| s.page_comments())
-                })),
+                }))
+                .child(
+                    nu::Button::icon_only(&icons::X, "Close comments")
+                        .variant(nu::ButtonVariant::GhostMuted)
+                        .size(nu::ButtonSize::Sm)
+                        .on_press(App::toggle_comments)
+                        .build(&look.t)
+                        .key("comments-close"),
+                ),
         )
         .children(s.comment_on.as_ref().and_then(|b| s.block(b)).map(|b| {
             let quote = b.kind.text().map(|t| t.to_plain()).unwrap_or_default();
@@ -1496,6 +1735,10 @@ fn comments_pane(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
                     .border_sides([0.0, 0.0, 0.0, 2.0], look.fg(0.25))
                     .child(
                         text(quote)
+                            .key("comment-quote-text")
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap()
                             .font(look.style(13.0, 19.0, 400.0))
                             .color(look.muted())
                             .max_lines(3),
@@ -1520,7 +1763,7 @@ fn comment_row(s: &App, c: &crate::notion::Comment, look: &Look, layer: &mut Vec
     let body = look.style(14.0, 21.0, 400.0);
     let open = s.menu == Some(MenuAt::Comment(c.id.clone()));
     let hovered = s.hover_comment.as_deref() == Some(c.id.as_str());
-    let actions = if c.mine && (hovered || open) {
+    let actions = if c.mine && !s.workspace_read_only() && (hovered || open) {
         let (mid, eid, did) = (c.id.clone(), c.id.clone(), c.id.clone());
         let button = nu::Button::icon_only(&icons::MORE_HORIZONTAL, "Comment actions")
             .variant(nu::ButtonVariant::GhostMuted)
@@ -1648,12 +1891,35 @@ fn peek_pane(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
         );
     let mut body = col().key("peek-body").w_full().px(20.0).pb(24.0).gap(14.0);
     let Some(d) = doc else {
+        let state = if let Some(error) = &s.peek_error {
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(
+                    text(error.clone())
+                        .font(look.body())
+                        .color(look.text())
+                        .wrap(),
+                )
+                .child(
+                    row().child(
+                        nu::Button::new("Retry")
+                            .icon(&icons::REFRESH)
+                            .variant(nu::ButtonVariant::Outline)
+                            .on_press(move |s: &mut App| s.open_peek(&id))
+                            .build(&look.t)
+                            .key("peek-retry"),
+                    ),
+                )
+        } else {
+            nu::Shimmer::new("Loading…").build(&look.t)
+        };
         return col()
             .key("peek")
             .w_full()
             .h_full()
             .child(bar)
-            .child(body.child(nu::Shimmer::new("Loading…").build(&look.t)));
+            .child(body.child(state));
     };
     let title = if d.title.trim().is_empty() {
         "Untitled".to_owned()
@@ -1701,17 +1967,10 @@ fn peek_pane(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
                 row()
                     .key(format!("peek-prop-{name}"))
                     .w_full()
-                    .h(32.0)
+                    .min_h((24.0 * look.scale).max(34.0))
                     .gap(12.0)
                     .center_y()
-                    .child(
-                        text(name.clone())
-                            .font(look.style(13.0, 18.0, 400.0))
-                            .color(look.muted())
-                            .truncate()
-                            .w(120.0)
-                            .shrink_by(0.0),
-                    )
+                    .child(crate::blocks::property_label(name, 112.0, true, look))
                     .child(
                         row()
                             .grow(1.0)
@@ -1772,107 +2031,6 @@ fn peek_pane(s: &App, look: &Look, layer: &mut Vec<El>) -> El {
         )
 }
 
-fn connect_dialog(s: &App, look: &Look, layer: &mut Vec<El>) {
-    let k = &look.k;
-    let Some(c) = &s.connect else { return };
-    let step = |n: &str, body: El| {
-        row()
-            .w_full()
-            .gap(10.0)
-            .child(
-                row()
-                    .size(22.0, 22.0)
-                    .radius(11.0)
-                    .center()
-                    .shrink_by(0.0)
-                    .fill(look.wash())
-                    .child(
-                        text(n.to_owned())
-                            .font(k.ty.small_medium)
-                            .color(look.muted()),
-                    ),
-            )
-            .child(col().grow(1.0).min_w(0.0).pt(2.0).child(body))
-    };
-    let line = |t: &str| {
-        text(t.to_owned())
-            .font(look.style(14.0, 20.0, 400.0))
-            .color(look.text())
-            .wrap()
-    };
-    let open_integrations = nu::Button::new("Open Notion integrations")
-        .variant(nu::ButtonVariant::Outline)
-        .icon(&icons::EXTERNAL_LINK)
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
-            s.follow_link("https://www.notion.so/profile/integrations", tx)
-        })
-        .build(&look.t)
-        .key("connect-open");
-    let field = nu::Input::new(&c.edit)
-        .placeholder("ntn_…")
-        .label("Integration secret")
-        .secure(true)
-        .disabled(c.checking)
-        .on_edit(App::connect_edit)
-        .on_submit(|s: &mut App, _: &mut Tx| s.submit_connect())
-        .build(&look.t)
-        .key("connect-token");
-    let mut body = col()
-        .key("connect-body")
-        .w_full()
-        .px(16.0)
-        .pt(4.0)
-        .pb(16.0)
-        .gap(14.0)
-        .child(step("1", col().gap(8.0).child(line("Make an internal integration and give it Read, Update and Insert content, plus Read and Insert comments.")).child(row().child(open_integrations))))
-        .child(step("2", line("In Notion, open each top-level page you want here, then ⋯ → Connections → your integration.")))
-        .child(step("3", col().w_full().gap(8.0).child(line("Paste the integration's secret.")).child(field)));
-    if let Some(e) = &c.error {
-        body = body.child(
-            text(e.clone())
-                .key("connect-error")
-                .font(look.style(13.0, 18.0, 400.0))
-                .color(look.tint(Tint::Red))
-                .wrap(),
-        );
-    }
-    body = body.child(
-        text(format!(
-            "Runtion keeps it in {} and sends it only to Notion.",
-            crate::secret::vault_name()
-        ))
-        .font(look.style(13.0, 18.0, 400.0))
-        .color(look.faint())
-        .wrap(),
-    );
-    let connect = if c.checking {
-        nu::Button::new("Checking…")
-            .loading(true)
-            .build(&look.t)
-            .key("connect-submit")
-    } else {
-        nu::Button::new("Connect")
-            .on_press(|s: &mut App| s.submit_connect())
-            .build(&look.t)
-            .key("connect-submit")
-    };
-    nu::Dialog::new("connect")
-        .title("Connect your Notion workspace")
-        .open(true)
-        .width(480.0)
-        .on_close(|s: &mut App| s.connect = None)
-        .body(body)
-        .action(
-            nu::Button::new("Cancel")
-                .variant(nu::ButtonVariant::Ghost)
-                .on_press(|s: &mut App| s.connect = None)
-                .build(&look.t)
-                .key("connect-cancel"),
-        )
-        .action(connect)
-        .build(&look.t, layer);
-}
-
 fn trash_dialog(s: &App, look: &Look, layer: &mut Vec<El>) {
     let Some(id) = &s.confirm_trash else { return };
     let title = s
@@ -1880,7 +2038,12 @@ fn trash_dialog(s: &App, look: &Look, layer: &mut Vec<El>) {
         .map_or("this page", |i| i.title_or_untitled())
         .to_owned();
     let kids = s.has_children(id);
-    let body = if kids {
+    let body = if s.is_local() {
+        let which = if kids { "and its subpages " } else { "" };
+        format!(
+            "Remove “{title}” {which}from this workspace? You can undo this briefly after removal."
+        )
+    } else if kids {
         format!(
             "“{title}” and the pages inside it go to Notion's trash. You can restore them from there for 30 days."
         )
@@ -1902,6 +2065,7 @@ fn trash_dialog(s: &App, look: &Look, layer: &mut Vec<El>) {
         )
         .action(
             nu::Button::new("Move to trash")
+                .icon(&icons::TRASH)
                 .variant(nu::ButtonVariant::Destructive)
                 .on_press_tx(|s: &mut App, tx: &mut Tx| s.trash(tx.clock()))
                 .build(&look.t)
@@ -1911,11 +2075,10 @@ fn trash_dialog(s: &App, look: &Look, layer: &mut Vec<El>) {
 }
 
 fn delete_property_dialog(s: &App, look: &Look, layer: &mut Vec<El>) {
-    let name = match (s.confirm_prop, s.current_doc().map(|d| &d.body)) {
-        (Some(i), Some(Body::Database { columns, .. })) => columns.get(i).map(|c| c.name.clone()),
-        _ => None,
+    let Some(target) = &s.confirm_prop else {
+        return;
     };
-    let Some(name) = name else { return };
+    let name = &target.column.name;
     nu::Dialog::new("delete-property")
         .title("Delete property?")
         .description(format!(
@@ -1933,6 +2096,7 @@ fn delete_property_dialog(s: &App, look: &Look, layer: &mut Vec<El>) {
         )
         .action(
             nu::Button::new("Delete property")
+                .icon(&icons::TRASH)
                 .variant(nu::ButtonVariant::Destructive)
                 .on_press(|s: &mut App| s.delete_column())
                 .build(&look.t)
@@ -1965,19 +2129,33 @@ fn palette(s: &App, look: &Look, layer: &mut Vec<El>) {
             "Search pages"
         })
         .on_edit_opt(|s: &mut App| s.palette.as_mut().map(|p| &mut p.query))
+        .on_input_change(|_: &mut App, tx: &mut Tx| tx.scroll_to_y("palette-scroll", 0.0))
         .on_submit(|s: &mut App, _: &mut Tx| s.palette_open_cursor())
         .on_escape(|s: &mut App, _: &mut Tx| s.palette = None);
     let bar = row()
         .key("palette-bar")
         .w_full()
-        .h(50.0)
-        .px(16.0)
-        .gap(12.0)
+        .h(54.0 + 14.0 * (look.scale - 1.0).max(0.0))
+        .px(18.0)
+        .gap(10.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], look.line())
-        .child(icon(&icons::SEARCH, 18.0).color(look.muted()))
+        .child(
+            icon(
+                if p.moving.is_some() {
+                    &icons::ARROW_MOVE
+                } else {
+                    &icons::SEARCH
+                },
+                20.0,
+            )
+            .color(look.text())
+            .a11y_hidden(),
+        )
         .child(field);
-    let heading = if p.query.text.trim().is_empty() {
+    let heading = if p.moving.is_some() {
+        "Destinations"
+    } else if p.query.text.trim().is_empty() {
         "Recent"
     } else {
         "Pages"
@@ -1985,7 +2163,7 @@ fn palette(s: &App, look: &Look, layer: &mut Vec<El>) {
     let mut list = col().key("palette-results").w_full().padding(8.0);
     if results.is_empty() {
         list = list.child(
-            row().h(40.0).px(10.0).center_y().child(
+            row().h(48.0).px(10.0).center_y().child(
                 text("No pages match")
                     .font(look.style(13.0, 18.0, 400.0))
                     .color(look.muted()),
@@ -1994,13 +2172,15 @@ fn palette(s: &App, look: &Look, layer: &mut Vec<El>) {
     } else {
         list = list.child(
             text(heading)
-                .font(look.style(12.0, 16.0, 500.0))
-                .color(look.faint())
+                .key("palette-heading")
+                .font(look.style(12.0, 16.0, 550.0))
+                .color(look.muted())
                 .px(10.0)
-                .pt(4.0)
-                .pb(6.0),
+                .pt(3.0)
+                .pb(5.0),
         );
     }
+    let show_icons = results.iter().any(|i| i.icon != PageIcon::None);
     for (i, item) in results.iter().enumerate() {
         let id = item.id.clone();
         let trail = s
@@ -2015,12 +2195,12 @@ fn palette(s: &App, look: &Look, layer: &mut Vec<El>) {
             trail
         };
         let trail = s.palette_snippet(&item.id).unwrap_or(trail);
-        let mut r = look
+        let r = look
             .t
             .corner(row(), 10.0)
             .key(format!("palette-{}", item.id))
             .w_full()
-            .h(40.0)
+            .h(36.0_f32.max(26.0 * look.scale))
             .px(10.0)
             .gap(10.0)
             .center_y()
@@ -2028,16 +2208,21 @@ fn palette(s: &App, look: &Look, layer: &mut Vec<El>) {
             .cursor(Cursor::Pointer)
             .role("option")
             .label(item.title_or_untitled().to_owned())
-            .child(
-                row()
-                    .key("lead")
-                    .size(24.0, 24.0)
-                    .center()
-                    .child(page_icon(&item.icon, item.kind, 18.0, look)),
-            )
+            .focus_selected(i == p.cursor())
+            .fill(if i == p.cursor() {
+                look.selected()
+            } else {
+                Color::TRANSPARENT
+            })
+            .children(show_icons.then(|| {
+                row().key("lead").size(20.0, 20.0).center().children(
+                    (item.icon != PageIcon::None)
+                        .then(|| page_icon(&item.icon, item.kind, 18.0, look)),
+                )
+            }))
             .child(
                 text(item.title_or_untitled().to_owned())
-                    .font(look.style(13.0, 18.0, 500.0))
+                    .font(look.style(14.0, 20.0, 450.0))
                     .color(look.text())
                     .truncate()
                     .shrink(),
@@ -2049,7 +2234,7 @@ fn palette(s: &App, look: &Look, layer: &mut Vec<El>) {
                     .color(look.faint())
                     .truncate()
                     .shrink()
-                    .max_w(300.0),
+                    .max_w(260.0),
             )
             .on_press(
                 move |s: &mut App| match s.palette.take().and_then(|p| p.moving) {
@@ -2057,23 +2242,31 @@ fn palette(s: &App, look: &Look, layer: &mut Vec<El>) {
                     None => s.navigate(&id, true),
                 },
             );
-        if i == p.cursor() {
-            r = r.fill(look.t.c.shell);
-        }
         list = list.child(r);
     }
     let foot = row()
         .key("palette-foot")
         .w_full()
-        .h(34.0)
-        .px(16.0)
-        .gap(14.0)
+        .h(40.0_f32.max(30.0 * look.scale))
+        .px(18.0)
+        .gap(16.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], look.line())
         .children(
             [
                 ("↑↓", "to move"),
-                ("Return", "to open"),
+                (
+                    if cfg!(target_os = "macos") {
+                        "Return"
+                    } else {
+                        "Enter"
+                    },
+                    if p.moving.is_some() {
+                        "to move here"
+                    } else {
+                        "to open"
+                    },
+                ),
                 ("Esc", "to close"),
             ]
             .map(|(keys, what)| {
@@ -2088,13 +2281,34 @@ fn palette(s: &App, look: &Look, layer: &mut Vec<El>) {
                     )
             }),
         );
-    nu::Dialog::new("palette")
-        .close_button(false)
-        .open(true)
-        .width(620.0)
-        .on_close(|s: &mut App| s.palette = None)
-        .body(col().w_full().child(bar).child(list).child(foot))
-        .build(&look.t, layer);
+    let body = col()
+        .w(576.0)
+        .max_h(look.window_height - 64.0)
+        .child(bar)
+        .child(
+            col()
+                .key("palette-scroll")
+                .w_full()
+                .min_h(0.0)
+                .shrink()
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list),
+        )
+        .child(foot);
+    crate::ui::panel(
+        "palette",
+        if p.moving.is_some() {
+            "Move to"
+        } else {
+            "Search pages"
+        },
+        body,
+        look,
+        |s| s.palette = None,
+        layer,
+    );
 }
 
 /// The block context menu's entries, with "Turn into" as a submenu.
@@ -2103,7 +2317,7 @@ pub fn block_menu_items(s: &App, block: &str) -> Vec<nu::DropdownMenuItem> {
         .current_doc()
         .and_then(|d| match &d.body {
             Body::Page { blocks, .. } => crate::notion::find_block(blocks, block).map(|b| {
-                b.children.is_empty()
+                !b.has_children()
                     && (b.kind.api_name().is_some()
                         || matches!(b.kind, crate::notion::BlockKind::Code { .. }))
             }),
@@ -2111,19 +2325,27 @@ pub fn block_menu_items(s: &App, block: &str) -> Vec<nu::DropdownMenuItem> {
         })
         .unwrap_or(false);
     let mut items = Vec::new();
-    if turnable {
+    if turnable && !s.locked() {
         let entries: Vec<nu::DropdownMenuItem> = TURN_INTO
             .iter()
             .map(|(label, kind)| {
                 let (id, kind) = (block.to_owned(), *kind);
-                nu::DropdownMenuItem::new(format!("into-{kind}"), *label).on_select_tx(
-                    move |s: &mut App, tx: &mut Tx| {
+                let glyph = crate::editing::SLASH
+                    .iter()
+                    .find(|item| item.kind == kind)
+                    .map_or(&icons::TYPE, |item| item.icon);
+                nu::DropdownMenuItem::new(format!("into-{kind}"), *label)
+                    .icon(glyph)
+                    .on_select_tx(move |s: &mut App, tx: &mut Tx| {
                         s.turn_into(&id, kind, tx.clock());
-                    },
-                )
+                    })
             })
             .collect();
-        items.push(nu::DropdownMenuItem::new("block-turn", "Turn into").submenu(entries));
+        items.push(
+            nu::DropdownMenuItem::new("block-turn", "Turn into")
+                .icon(&icons::ARROW_LEFT_RIGHT)
+                .submenu(entries),
+        );
     }
     let copyable = s
         .current_doc()
@@ -2134,7 +2356,7 @@ pub fn block_menu_items(s: &App, block: &str) -> Vec<nu::DropdownMenuItem> {
             Body::Database { .. } => None,
         })
         .unwrap_or(false);
-    if copyable {
+    if copyable && !s.locked() {
         let id = block.to_owned();
         items.push(
             nu::DropdownMenuItem::new("block-duplicate", "Duplicate")
@@ -2154,6 +2376,9 @@ pub fn block_menu_items(s: &App, block: &str) -> Vec<nu::DropdownMenuItem> {
             .icon(&icons::LINK)
             .on_select_tx(move |s: &mut App, tx: &mut Tx| s.copy_block_link(&id, tx)),
     );
+    if s.locked() {
+        return items;
+    }
     let id = block.to_owned();
     items.push(
         nu::DropdownMenuItem::new("block-delete", "Delete")

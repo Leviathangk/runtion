@@ -48,17 +48,15 @@ pub fn page(s: &App, d: &Doc, look: &Look, layer: &mut Vec<El>) -> El {
                 row()
                     .key(format!("prop-{name}"))
                     .w_full()
-                    .h(34.0)
+                    .h((24.0 * look.scale).max(34.0))
                     .gap(12.0)
                     .center_y()
-                    .child(
-                        text(name.clone())
-                            .font(look.style(14.0, 20.0, 400.0))
-                            .color(look.muted())
-                            .truncate()
-                            .w(160.0)
-                            .shrink_by(0.0),
-                    )
+                    .child(property_label(
+                        name,
+                        (look.panel_width * 0.28).clamp(112.0, 160.0),
+                        false,
+                        look,
+                    ))
                     .child(
                         row()
                             .key("value")
@@ -72,7 +70,7 @@ pub fn page(s: &App, d: &Doc, look: &Look, layer: &mut Vec<El>) -> El {
         }
         c = c.child(list);
     }
-    let mut list = col().key("blocks").w_full().gap(2.0);
+    let mut list = col().key("blocks").items_stretch().w_full().gap(2.0);
     for (i, b) in blocks.iter().enumerate() {
         let number = numbering(blocks, i);
         list = list.child(top_level(s, b, number, i == 0, look, layer));
@@ -85,6 +83,20 @@ pub fn page(s: &App, d: &Doc, look: &Look, layer: &mut Vec<El>) -> El {
         list = list.growth(rune::GrowthSpec::default()).virtualize(32.0);
     }
     c = c.child(list);
+    if s.is_local() {
+        for child in s.children_of(Some(&d.id)) {
+            let kind = if child.kind == Kind::Database {
+                BlockKind::ChildDatabase(child.title.clone())
+            } else {
+                BlockKind::ChildPage(child.title.clone())
+            };
+            let link = Block::new(&child.id, kind);
+            c = c.child(
+                render_block(s, &link, 0, 0, false, look, layer)
+                    .key(format!("local-child-{}", child.id)),
+            );
+        }
+    }
     if s.draft_after.is_none() && !s.locked() {
         c = c.child(draft(s, look, blocks.is_empty()));
     }
@@ -414,6 +426,8 @@ fn cover(s: &App, url: &str, look: &Look, layer: &mut Vec<El>) -> El {
         .cursor(Cursor::Pointer)
         .role("button")
         .label("Change cover")
+        .gap(6.0)
+        .child(icon(&icons::IMAGE, 16.0).color(look.icon()).a11y_hidden())
         .child(
             text("Change cover")
                 .font(look.style(12.0, 16.0, 500.0))
@@ -430,7 +444,7 @@ fn cover(s: &App, url: &str, look: &Look, layer: &mut Vec<El>) -> El {
         .build(
             &look.t,
             trigger,
-            col().padding(8.0).child(cover_gallery(s, look)),
+            || col().padding(8.0).child(cover_gallery(s, look)),
             |s: &mut App| s.menu = None,
             layer,
         );
@@ -448,7 +462,22 @@ const GALLERY_INSET: f32 = 16.0;
 /// Notion's cover gallery, as tiles to pick from, and a way to take the cover off.
 fn cover_gallery(s: &App, look: &Look) -> El {
     let mut grid = col().key("cover-gallery").gap(6.0);
-    for chunk in crate::style::COVERS.chunks(4) {
+    if s.is_local() {
+        grid = grid.child(
+            nu::Button::new("Choose image…")
+                .variant(nu::ButtonVariant::Ghost)
+                .icon(&icons::IMAGE)
+                .on_press_tx(App::choose_local_cover)
+                .build(&look.t)
+                .key("pick-local-cover"),
+        );
+    }
+    let covers = if s.is_local() {
+        &[][..]
+    } else {
+        &crate::style::COVERS[..]
+    };
+    for chunk in covers.chunks(4) {
         let mut line = row().gap(6.0);
         for name in chunk {
             let url = crate::style::cover_url(name);
@@ -481,6 +510,12 @@ fn cover_gallery(s: &App, look: &Look) -> El {
             .cursor(Cursor::Pointer)
             .role("button")
             .label("Remove cover")
+            .gap(6.0)
+            .child(
+                icon(&icons::IMAGE_OFF, 16.0)
+                    .color(look.icon())
+                    .a11y_hidden(),
+            )
             .child(
                 text("Remove cover")
                     .font(look.style(13.0, 18.0, 400.0))
@@ -512,9 +547,9 @@ pub fn cell(value: &crate::notion::Cell, look: &Look) -> El {
     }
     match value.tint {
         Some(t) => row()
-            .h(22.0)
+            .h((18.0 * look.scale + 4.0).max(22.0))
             .px(8.0)
-            .radius(11.0)
+            .radius(16.0)
             .center_y()
             .fill(look.tint(t).alpha(if look.dark { 0.18 } else { 0.14 }))
             .min_w(0.0)
@@ -539,6 +574,7 @@ fn header(s: &App, d: &Doc, kind: Kind, look: &Look, layer: &mut Vec<El>) -> El 
             .key("doc-icon")
             .radius(10.0)
             .padding(2.0)
+            .ml(-6.0)
             .hover_fill(look.wash())
             .cursor(Cursor::Pointer)
             .role("button")
@@ -547,7 +583,7 @@ fn header(s: &App, d: &Doc, kind: Kind, look: &Look, layer: &mut Vec<El>) -> El 
             .on_press(move |s: &mut App| s.open_icon_picker(open)),
         PageIcon::None => row()
             .key("add-icon")
-            .h(26.0)
+            .h(30.0)
             .px(6.0)
             .ml(-6.0)
             .gap(6.0)
@@ -557,6 +593,11 @@ fn header(s: &App, d: &Doc, kind: Kind, look: &Look, layer: &mut Vec<El>) -> El 
             .cursor(Cursor::Pointer)
             .role("button")
             .label("Add icon")
+            .child(
+                icon(&icons::EMOJI_ADD, 16.0)
+                    .color(look.icon())
+                    .a11y_hidden(),
+            )
             .child(
                 text("Add icon")
                     .font(look.style(13.0, 18.0, 400.0))
@@ -569,17 +610,35 @@ fn header(s: &App, d: &Doc, kind: Kind, look: &Look, layer: &mut Vec<El>) -> El 
             s.emoji.remember(e);
             s.set_icon(Some(e));
         });
-    let icon_el = nu::EmojiPickerPopover::new(picker)
-        .trigger(trigger)
-        .open(open)
-        .placement(nu::Placement::BottomStart)
-        .on_close(|s: &mut App| s.menu = None)
-        .build(&look.t, layer);
+    let icon_el = if look.window_height < 610.0 {
+        // The native picker has a fixed 398-point grid and category strip.
+        // Center the full surface when a popup below the page icon would be clipped.
+        if open {
+            rune_headless::Dialog::new("icon-picker-modal")
+                .label("Emoji picker")
+                .open(true)
+                .scrim(el().fill(rune::Color::BLACK.alpha(0.25)))
+                .content(crate::ui::card(
+                    &look.t,
+                    col().w(314.0).child(picker.build(&look.t)),
+                ))
+                .on_close(|s: &mut App| s.menu = None)
+                .build(layer);
+        }
+        trigger
+    } else {
+        nu::EmojiPickerPopover::new(picker)
+            .trigger(trigger)
+            .open(open)
+            .placement(nu::Placement::BottomStart)
+            .on_close(|s: &mut App| s.menu = None)
+            .build(&look.t, layer)
+    };
     let locked = s.locked();
     let add_cover = (d.cover.is_none() && !locked && kind == Kind::Page).then(|| {
         row()
             .key("add-cover")
-            .h(26.0)
+            .h(30.0)
             .px(6.0)
             .gap(6.0)
             .radius(8.0)
@@ -588,12 +647,19 @@ fn header(s: &App, d: &Doc, kind: Kind, look: &Look, layer: &mut Vec<El>) -> El 
             .cursor(Cursor::Pointer)
             .role("button")
             .label("Add cover")
+            .child(icon(&icons::IMAGE, 16.0).color(look.icon()).a11y_hidden())
             .child(
                 text("Add cover")
                     .font(look.style(13.0, 18.0, 400.0))
                     .color(look.faint()),
             )
-            .on_press(|s: &mut App| s.add_cover())
+            .on_press(|s: &mut App, tx: &mut Tx| {
+                if s.is_local() {
+                    s.choose_local_cover(tx)
+                } else {
+                    s.add_cover()
+                }
+            })
     });
     let icon_el = if locked {
         page_icon(&d.icon, kind, 44.0, look)
@@ -609,6 +675,7 @@ fn header(s: &App, d: &Doc, kind: Kind, look: &Look, layer: &mut Vec<El>) -> El 
             .children(add_cover),
     );
     let style = look.style(32.0, 40.0, 500.0);
+    let placeholder = look.fg(if look.dark { 0.3 } else { 0.52 });
     if let Some(edit) = &s.title_edit {
         return h.child(
             text_input(edit, style)
@@ -617,7 +684,7 @@ fn header(s: &App, d: &Doc, kind: Kind, look: &Look, layer: &mut Vec<El>) -> El 
                 .single_line()
                 .color(look.fg(1.0))
                 .caret(look.fg(1.0), look.fg(0.18))
-                .placeholder("Untitled", look.fg(0.3))
+                .placeholder("Untitled", placeholder)
                 .label("Page title")
                 .on_edit_opt(|s: &mut App| s.title_edit.as_mut())
                 .on_submit(|s: &mut App, _: &mut Tx| s.commit_title())
@@ -633,7 +700,7 @@ fn header(s: &App, d: &Doc, kind: Kind, look: &Look, layer: &mut Vec<El>) -> El 
     let title = text(title.to_owned())
         .key("doc-title")
         .font(style)
-        .color(look.fg(if untitled { 0.3 } else { 1.0 }))
+        .color(if untitled { placeholder } else { look.fg(1.0) })
         .wrap()
         .role("heading");
     h.child(if locked {
@@ -643,6 +710,129 @@ fn header(s: &App, d: &Doc, kind: Kind, look: &Look, layer: &mut Vec<El>) -> El 
             .cursor(Cursor::Text)
             .on_press(|s: &mut App, tx: &mut Tx| s.start_title_edit(tx))
     })
+}
+
+/// Property names share one text column in both a page and a side peek.
+pub(crate) fn property_label(name: &str, width: f32, compact: bool, look: &Look) -> El {
+    let (size, line) = if compact { (13.0, 18.0) } else { (14.0, 20.0) };
+    text(name.to_owned())
+        .key("property-label")
+        .w(width)
+        .shrink_by(0.0)
+        .font(look.style(size, line, 400.0))
+        .color(look.muted())
+        .truncate()
+}
+
+fn property_choices(
+    s: &App,
+    target: Option<String>,
+    n: String,
+    value: &crate::notion::Cell,
+    col: &Column,
+    look: &Look,
+) -> El {
+    let multi = col.kind == "multi_select";
+    let query = s.option_query.text.trim().to_owned();
+    let creates = !query.is_empty()
+        && col.kind != "status"
+        && !col
+            .options
+            .iter()
+            .any(|(o, _)| o.eq_ignore_ascii_case(&query));
+    let t = &look.t;
+    let find = row().w_full().px(4.0).pt(2.0).pb(4.0).child(
+        nu::InputGroup::new(&s.option_query)
+            .leading_icon(&icons::SEARCH)
+            .size(nu::InputSize::Sm)
+            .placeholder(if col.kind == "status" {
+                "Search for an option"
+            } else {
+                "Search or add an option"
+            })
+            .label("Search options")
+            .on_edit(|s: &mut App| &mut s.option_query)
+            .on_submit({
+                let (n, t, current) = (n.clone(), target.clone(), value.chosen.clone());
+                move |s: &mut App, tx: &mut Tx| {
+                    s.submit_option(t.as_deref(), &n, multi, &current, tx.clock())
+                }
+            })
+            .build(t)
+            .key("opt-query"),
+    );
+    let mut list = crate::ui::list().child(find);
+    let low = query.to_lowercase();
+    for (opt, tint) in &col.options {
+        if !opt.to_lowercase().contains(&low) {
+            continue;
+        }
+        let chosen = value.chosen.contains(opt);
+        let (n, o, current, tg) = (n.clone(), opt.clone(), value.chosen.clone(), target.clone());
+        let dot = row()
+            .size(10.0, 10.0)
+            .radius(5.0)
+            .fill(tint.map_or(look.faint(), |t| look.tint(t)));
+        list = list.child(
+            crate::ui::item(
+                t,
+                format!("opt-{opt}"),
+                opt.clone(),
+                Some(dot),
+                Some(chosen),
+            )
+            .on_press(move |s: &mut App, tx: &mut Tx| {
+                let v = if multi {
+                    let mut next = current.clone();
+                    if chosen {
+                        next.retain(|x| *x != o);
+                    } else {
+                        next.push(o.clone());
+                    }
+                    PropValue::Many(next)
+                } else {
+                    PropValue::Choose(Some(o.clone()))
+                };
+                s.set_prop_on(tg.as_deref(), &n, v, tx.clock());
+            }),
+        );
+    }
+    if creates {
+        let (n, tg, current) = (n.clone(), target.clone(), value.chosen.clone());
+        list = list.child(
+            crate::ui::item(
+                t,
+                "opt-create",
+                format!("Create “{query}”"),
+                Some(crate::ui::glyph(t, &icons::PLUS)),
+                None,
+            )
+            .on_press(move |s: &mut App, tx: &mut Tx| {
+                s.create_option(tg.as_deref(), &n, multi, &current, tx.clock())
+            }),
+        );
+    }
+    if !value.chosen.is_empty() && col.kind != "status" && query.is_empty() {
+        let (n, tg) = (n.clone(), target.clone());
+        list = list.child(crate::ui::separator(t)).child(
+            crate::ui::item(
+                t,
+                "opt-clear",
+                "Clear",
+                Some(crate::ui::glyph(t, &icons::X)),
+                None,
+            )
+            .on_press(move |s: &mut App, tx: &mut Tx| {
+                let v = if multi {
+                    PropValue::Many(Vec::new())
+                } else {
+                    PropValue::Choose(None)
+                };
+                s.set_prop_on(tg.as_deref(), &n, v, tx.clock());
+            }),
+        );
+    }
+    list.w(240.0)
 }
 
 /// A property value, changeable in place when Notion allows it: a tick, a menu of choices, or
@@ -656,16 +846,14 @@ pub fn prop_value(
     look: &Look,
     layer: &mut Vec<El>,
 ) -> El {
-    let Some(col) = column.filter(|c| c.editable()) else {
+    let Some(col) =
+        column.filter(|c| c.editable() && !s.locked() && !page.is_some_and(|id| s.read_only(id)))
+    else {
         return cell(value, look);
     };
     let shown = cell(value, look);
     let n = name.to_owned();
     let target = page.map(str::to_owned);
-    let menu_at = match page {
-        None => MenuAt::Prop(name.to_owned()),
-        Some(p) => MenuAt::Cell(p.to_owned(), name.to_owned()),
-    };
     match col.kind.as_str() {
         "checkbox" => {
             let on = value.check.unwrap_or(false);
@@ -687,8 +875,11 @@ pub fn prop_value(
                 })
         }
         "select" | "status" | "multi_select" => {
-            let open = s.menu.as_ref() == Some(&menu_at);
-            let m = menu_at.clone();
+            let m = match page {
+                None => MenuAt::Prop(name.to_owned()),
+                Some(p) => MenuAt::Cell(p.to_owned(), name.to_owned()),
+            };
+            let open = s.menu.as_ref() == Some(&m);
             let trigger = row()
                 .key(format!("choose-{name}"))
                 .h(28.0)
@@ -716,101 +907,6 @@ pub fn prop_value(
                         tx.focus("opt-query", false);
                     }
                 });
-            let multi = col.kind == "multi_select";
-            let query = s.option_query.text.trim().to_owned();
-            let creates = !query.is_empty()
-                && col.kind != "status"
-                && !col
-                    .options
-                    .iter()
-                    .any(|(o, _)| o.eq_ignore_ascii_case(&query));
-            let t = &look.t;
-            let find = row().w_full().px(4.0).pt(2.0).pb(4.0).child(
-                nu::Input::new(&s.option_query)
-                    .size(nu::InputSize::Sm)
-                    .placeholder(if col.kind == "status" {
-                        "Search for an option"
-                    } else {
-                        "Search or add an option"
-                    })
-                    .label("Search options")
-                    .on_edit(|s: &mut App| &mut s.option_query)
-                    .on_submit({
-                        let (n, t, current) = (n.clone(), target.clone(), value.chosen.clone());
-                        move |s: &mut App, tx: &mut Tx| {
-                            s.submit_option(t.as_deref(), &n, multi, &current, tx.clock())
-                        }
-                    })
-                    .build(t)
-                    .key("opt-query"),
-            );
-            let mut list = crate::ui::list().child(find);
-            let low = query.to_lowercase();
-            for (opt, tint) in &col.options {
-                if !opt.to_lowercase().contains(&low) {
-                    continue;
-                }
-                let chosen = value.chosen.contains(opt);
-                let (n, o, current, tg) =
-                    (n.clone(), opt.clone(), value.chosen.clone(), target.clone());
-                let dot = row()
-                    .size(10.0, 10.0)
-                    .radius(5.0)
-                    .fill(tint.map_or(look.faint(), |t| look.tint(t)));
-                list = list.child(
-                    crate::ui::item(
-                        t,
-                        format!("opt-{opt}"),
-                        opt.clone(),
-                        Some(dot),
-                        Some(chosen),
-                    )
-                    .on_press(move |s: &mut App, tx: &mut Tx| {
-                        let v = if multi {
-                            let mut next = current.clone();
-                            if chosen {
-                                next.retain(|x| *x != o);
-                            } else {
-                                next.push(o.clone());
-                            }
-                            PropValue::Many(next)
-                        } else {
-                            PropValue::Choose(Some(o.clone()))
-                        };
-                        s.set_prop_on(tg.as_deref(), &n, v, tx.clock());
-                    }),
-                );
-            }
-            if creates {
-                let (n, tg, current) = (n.clone(), target.clone(), value.chosen.clone());
-                list = list.child(
-                    crate::ui::item(
-                        t,
-                        "opt-create",
-                        format!("Create “{query}”"),
-                        Some(crate::ui::glyph(t, &icons::PLUS)),
-                        None,
-                    )
-                    .on_press(move |s: &mut App, tx: &mut Tx| {
-                        s.submit_option(tg.as_deref(), &n, multi, &current, tx.clock())
-                    }),
-                );
-            }
-            if !value.chosen.is_empty() && col.kind != "status" && query.is_empty() {
-                let (n, tg) = (n.clone(), target.clone());
-                list = list.child(crate::ui::separator(t)).child(
-                    crate::ui::item(t, "opt-clear", "Clear", None, None).on_press(
-                        move |s: &mut App, tx: &mut Tx| {
-                            let v = if multi {
-                                PropValue::Many(Vec::new())
-                            } else {
-                                PropValue::Choose(None)
-                            };
-                            s.set_prop_on(tg.as_deref(), &n, v, tx.clock());
-                        },
-                    ),
-                );
-            }
             crate::ui::Pop::new(
                 match page {
                     None => format!("prop-menu-{name}"),
@@ -819,9 +915,9 @@ pub fn prop_value(
                 open,
             )
             .build(
-                t,
+                &look.t,
                 trigger,
-                list.w(240.0),
+                || property_choices(s, target, n, value, col, look),
                 |s: &mut App| s.menu = None,
                 layer,
             )
@@ -967,7 +1063,8 @@ fn top_level(
     let mid = id.clone();
     let mut wrapper = row()
         .key(format!("b-{}", b.id))
-        .w_full()
+        // Let the parent stretch the row across the reading width. The
+        // negative margin places only the controls in the reserved gutter.
         .ml(-HANDLE_W)
         .data(BlockRef(b.id.clone()))
         .child(
@@ -1252,8 +1349,8 @@ fn comment_marker(s: &App, id: &str, look: &Look) -> Option<El> {
     Some(
         row()
             .key("comment-marker")
-            .pin(None, Some(2.0), Some(-52.0), None)
-            .h(24.0)
+            .pin(None, Some(2.0), Some(-48.0), None)
+            .h((24.0 * look.scale).max(24.0))
             .px(6.0)
             .gap(4.0)
             .radius(6.0)
@@ -1281,7 +1378,39 @@ fn comment_marker(s: &App, id: &str, look: &Look) -> Option<El> {
 }
 
 fn children(s: &App, b: &Block, depth: u8, look: &Look, layer: &mut Vec<El>) -> Option<El> {
-    if b.unloaded {
+    if b.unloaded
+        && let Some(error) = s.toggle_errors.get(&b.id)
+    {
+        let id = b.id.clone();
+        return Some(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text(error.clone())
+                        .wrap()
+                        .font(look.style(13.0, 18.0, 400.0))
+                        .color(look.muted()),
+                )
+                .child(
+                    row().child(
+                        nu::Button::new("Retry")
+                            .icon(&icons::REFRESH)
+                            .variant(nu::ButtonVariant::Outline)
+                            .on_press(move |s: &mut App| {
+                                s.toggle_errors.remove(&id);
+                                if let Some(page) = s.current.clone() {
+                                    s.load_toggles(&page);
+                                }
+                            })
+                            .build(&look.t)
+                            .key("children-retry"),
+                    ),
+                )
+                .children(render_blocks(s, &b.children, depth + 1, look, layer)),
+        );
+    }
+    if b.unloaded && b.children.is_empty() {
         return Some(
             text("Loading…")
                 .key("children-loading")
@@ -1299,8 +1428,13 @@ fn children(s: &App, b: &Block, depth: u8, look: &Look, layer: &mut Vec<El>) -> 
     })
 }
 
-fn marker(content: El) -> El {
-    row().w(24.0).h(24.0).shrink_by(0.0).center().child(content)
+fn marker(content: El, look: &Look) -> El {
+    row()
+        .w(24.0 * look.scale.clamp(1.0, 1.35))
+        .h(24.0 * look.scale)
+        .shrink_by(0.0)
+        .center()
+        .child(content)
 }
 
 fn render_block(
@@ -1354,7 +1488,7 @@ fn render_block(
                         .w_full()
                         .gap(2.0)
                         .center_y()
-                        .child(marker(disclosure(b, open, look)))
+                        .child(marker(disclosure(b, open, look), look))
                         .child(heading),
                 );
                 if open && let Some(ch) = children(s, b, depth, look, layer) {
@@ -1372,6 +1506,7 @@ fn render_block(
                     text(glyph)
                         .font(look.style(17.0, 24.0, 400.0))
                         .color(look.text()),
+                    look,
                 ),
                 t,
                 look.text(),
@@ -1379,7 +1514,10 @@ fn render_block(
             .py(1.0)
         }
         BlockKind::Numbered(t) => item_row(
-            marker(text(format!("{number}.")).font(body).color(look.text())),
+            marker(
+                text(format!("{number}.")).font(body).color(look.text()),
+                look,
+            ),
             t,
             look.text(),
         )
@@ -1393,7 +1531,7 @@ fn render_block(
                 .label(t.to_plain())
                 .key("check");
             item_row(
-                marker(check),
+                marker(check, look),
                 t,
                 if checked { look.faint() } else { look.text() },
             )
@@ -1419,7 +1557,7 @@ fn render_block(
                 .w_full()
                 .gap(2.0)
                 .py(1.0)
-                .child(marker(disclosure(b, open, look)))
+                .child(marker(disclosure(b, open, look), look))
                 .child(content)
         }
         BlockKind::Quote(t) => {
@@ -1475,7 +1613,13 @@ fn render_block(
                 .radius(14.0)
                 .continuous_corners()
                 .fill(look.wash())
-                .child(row().key("lead").h(24.0).center_y().child(lead))
+                .child(
+                    row()
+                        .key("lead")
+                        .size(20.0, 24.0 * look.scale)
+                        .center()
+                        .child(lead),
+                )
                 .child(content)
         }
         BlockKind::Code { code, language } => {
@@ -1558,6 +1702,7 @@ fn render_block(
                 if head {
                     line = line.fill(look.wash());
                 }
+                let writable = crate::tables::writable_row(cells);
                 for (ci, c) in cells.iter().enumerate() {
                     let mut cell = col()
                         .key(format!("c{ci}"))
@@ -1569,7 +1714,12 @@ fn render_block(
                         cell = cell.border_sides([0.0, 0.0, 0.0, 1.0], look.line());
                     }
                     let style = look.style(14.0, 21.0, if head { 500.0 } else { 400.0 });
-                    line = line.child(cell.child(table_cell(s, &r.id, ci, c, style, look)));
+                    let content = if writable {
+                        table_cell(s, &r.id, ci, c, style, look)
+                    } else {
+                        rich_text(c, style, look.text(), look).selectable(true)
+                    };
+                    line = line.child(cell.child(content));
                 }
                 grid = grid.child(line);
             }
@@ -1800,6 +1950,7 @@ fn file_row(label: &str, url: &str, kind: &str, look: &Look) -> El {
         label.to_owned()
     };
     let uploading = url.is_empty();
+    let filename = name.clone();
     let u = url.to_owned();
     row()
         .w_full()
@@ -1834,7 +1985,9 @@ fn file_row(label: &str, url: &str, kind: &str, look: &Look) -> El {
                 .color(look.faint()),
         )
         .on_press(move |s: &mut App, tx: &mut Tx| {
-            if !u.is_empty() {
+            if u.starts_with(crate::local::FILE_PREFIX) {
+                s.save_attachment(&u, &filename, tx);
+            } else if !u.is_empty() {
                 s.follow_link(&u, tx);
             }
         })

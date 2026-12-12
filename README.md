@@ -1,8 +1,12 @@
-# Runtion
+<img src="packaging/icon.png" width="84" height="84" alt="">
 
-A native Notion client in Rust, drawn by [Rune](https://github.com/anomalyco/rune). One binary for macOS, Windows and Linux: no browser, no Electron, every pixel on the GPU.
+# Produktive
 
-![A page in Runtion, dark](docs/images/page-dark.png)
+Write notes, plan projects and organise databases in a native desktop app for macOS, Windows and Linux. Start with **Use local workspace** for a private SQLite library, or **Connect to Notion** to work on shared pages. Switch between them from the top of the sidebar.
+
+The local workspace works without an account. On a Mac, you can turn on **Settings → Workspace → iCloud sync** and choose a private iCloud Drive folder. [Local workspace and sync](docs/local-workspace.md)
+
+![A page in Produktive, dark](docs/images/page-dark.png)
 
 | | |
 | --- | --- |
@@ -13,11 +17,12 @@ A native Notion client in Rust, drawn by [Rune](https://github.com/anomalyco/run
 | ![Board](docs/images/board-dark.png) | ![Properties](docs/images/row-status-light.png) |
 | A database as a board, grouped by status | Edit a row's properties in place |
 
-The screenshots are the built-in demo workspace, rendered by the app itself (`--snap`).
+These screenshots use test data. Your local workspace starts empty.
 
 ## What it does
 
-- **Workspaces.** The sidebar's top row shows the workspace's tile and name, and switches between every workspace you've connected, each with its own token in the vault.
+- **Local workspace.** Create top-level pages and databases from the sidebar, add child pages, write comments and attach files. A SQLx worker stores your data in SQLite. Sync starts turned off.
+- **Notion workspaces.** Each connected workspace has its own token in the operating system's vault. Connecting to Notion leaves your local pages separate.
 - **Tabs.** Each tab keeps its own page and back/forward history; the tab bar's + starts a new page in a new tab, Ctrl/⌘-click opens a page in one, and the tabs come back next launch.
 - **Your workspace in a sidebar.** Every page and database the integration can see, nested as in Notion, with the page you're on opened down to. Favorites at the top, and a hover ⋯ on each page to move it into another page, rename it or trash it.
 - **Pages as Notion draws them.** Headings, paragraphs with bold, italic, code, colours and links, bulleted, numbered and to-do lists, toggles and toggle headings, quotes, callouts, code blocks coloured by language (written in place, with a language picker and Copy), Mermaid diagrams, block equations as math, tables you write in and add rows to, columns, dividers, images and covers, synced blocks, tables of contents, breadcrumbs, links to sub-pages, databases and other pages, files, PDFs, videos and audio as cards (upload by dropping them on the page, `/image` or `/file`), and bookmarks and embeds as links.
@@ -29,45 +34,46 @@ The screenshots are the built-in demo workspace, rendered by the app itself (`--
 - **Comments.** A side pane to read a page's comments, add one, and edit or delete your own (Ctrl/⌘ Shift M). Comment on a single block from its menu; blocks with comments show a count in the margin.
 - **Search.** Ctrl/⌘ K or P finds any page or database by title, and words on the pages opened this session, with a snippet of where. Before you type, it lists your recent pages.
 - **Back and forward** (Ctrl/⌘ [ and ]), **reload** (Ctrl/⌘ R), **sidebar** (Ctrl/⌘ Shift B).
-- **Settings** (Ctrl/⌘ ,): light, dark or the system's theme, translucency, the font, text size and width new pages get, whether launch reopens your tabs or the first page, and updates. The window opens at the size you left it, and on macOS the menu bar has File, View and Go.
+- **Settings** (Ctrl/⌘ ,) lets you choose a theme, icon style and window translucency, set page defaults, choose what opens at launch and manage updates. The window remembers its size.
 - **Live.** The open page checks every 30 seconds whether it changed in Notion and reloads if so (never while you're typing or saving), and the sidebar resyncs every 5 minutes.
-- **Offline.** The last copy of the workspace and each page you opened stays on disk, so the app starts on your pages at once and still shows them without a connection.
+- **Offline.** Read and edit downloaded pages, then close Produktive when you're done. Reopen the same workspace to resume syncing. Unfinished lines and comment drafts stay with their page or discussion.
 - **Translucent window** over the desktop where the platform blurs (macOS, Windows 11, Wayland), solid elsewhere. Turn it off from the account menu.
 - Light and dark follow the system.
 
-Every write goes straight to Notion, in order, on a background thread. The window never waits on the network.
+In a Notion workspace, Produktive stores pending changes and uploads locally and sends them to Notion in order. Routine saves are silent. If a change fails, a notification offers recovery actions. If the result is unknown, check Notion before retrying to avoid a duplicate. [Recovering unsaved changes](docs/troubleshooting.md#saving-changes) · [Notion cache and pending changes](docs/connect-notion.md#what-stays-on-your-computer)
 
 ## Download
 
-Grab the build for your computer from the [latest release](https://github.com/lassejlv/runtion/releases/latest):
+Grab the build for your computer from the [latest release](https://github.com/lassejlv/produktive/releases/latest):
 
 | Platform | File |
 | --- | --- |
-| macOS, Apple silicon | `Runtion-<version>-aarch64-apple-darwin.dmg` (or `.zip`) |
-| macOS, Intel | `Runtion-<version>-x86_64-apple-darwin.dmg` (or `.zip`) |
-| Windows, x64 | `Runtion-<version>-x86_64-pc-windows-msvc.zip` |
-| Windows, Arm | `Runtion-<version>-aarch64-pc-windows-msvc.zip` |
-| Linux, x64 | `runtion-<version>-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux, Arm | `runtion-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS, Apple silicon | `Produktive-<version>-aarch64-apple-darwin.dmg` (or `.zip`) |
+| macOS, Intel | `Produktive-<version>-x86_64-apple-darwin.dmg` (or `.zip`) |
+| Windows, x64 | `Produktive-<version>-x86_64-pc-windows-msvc.zip` |
+| Windows, Arm | `Produktive-<version>-aarch64-pc-windows-msvc.zip` |
+| Linux, x64 | `produktive-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux, Arm | `produktive-<version>-aarch64-unknown-linux-gnu.tar.gz` |
 
-On macOS, open the DMG (or unzip) and drag Runtion to Applications: the app is signed with Developer ID and notarized by Apple. The Windows builds aren't signed yet, so choose **More info** → **Run anyway** if SmartScreen asks.
+On macOS, open the DMG (or unzip) and drag Produktive to Applications: the app is signed with Developer ID and notarized by Apple. The Windows builds aren't signed yet, so choose **More info** → **Run anyway** if SmartScreen asks.
 
-**Updates install themselves.** Runtion checks for a new release at start and every six hours, downloads the one for your computer, checks it against the release's SHA-256, and swaps it in. **Restart to update** appears at the bottom of the sidebar when it's ready. Turn this off, or check now, from the account menu at the bottom of the sidebar.
+**Updates.** Release builds check at startup and every six hours. **Install updates automatically** controls whether a scheduled check can install a release. **Check now** in Settings only checks. Choose **Install** in the notification or Settings to download and verify the release, then **Restart**. The new session resumes pending changes.
 
-## Connect your workspace
+## Connect a Notion workspace
 
-1. Make an internal integration at [notion.so/profile/integrations](https://www.notion.so/profile/integrations). Give it Read, Update and Insert content, and Read and Insert comments for the comments pane.
-2. In Notion, share the pages you want with it (⋯ → Connections).
-3. In Runtion, choose **Connect Notion** at the bottom of the sidebar and paste the secret. It's checked with Notion and kept in the OS vault (macOS Keychain, Windows Credential Manager, Linux Secret Service). [The full guide](docs/connect-notion.md).
+1. Make an internal connection in the [Notion Developer portal](https://app.notion.com/developers/connections). Enable Read, Update and Insert content, plus Read and Insert comments for the comments pane.
+2. Share the pages you want with the connection in Notion.
+3. Paste the API token into **Integration secret** on Produktive's sign-in screen and choose **Connect to Notion**. Produktive checks the token with Notion and stores it in the OS vault when available. [The full guide](docs/connect-notion.md).
 
-`NOTION_TOKEN=ntn_… runtion` works too, and wins over a saved secret.
+`NOTION_TOKEN=ntn_… produktive` works too, and wins over a saved secret.
 
-Without a token it opens a small demo workspace.
+Use **How to get a secret** for setup help. Once connected, choose **Add a workspace…** in the sidebar's workspace menu to connect another account.
 
 Rust 1.100.0 or newer (pinned in `rust-toolchain.toml`). On Linux you need the usual window libraries: `libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libvulkan-dev libfontconfig-dev libdbus-1-dev`.
 
 ## Guides
 
+- [Local workspace, SQLite storage and iCloud sync](docs/local-workspace.md)
 - [Connect your Notion workspace](docs/connect-notion.md)
 - [Writing and editing](docs/writing.md)
 - [Databases](docs/databases.md)
@@ -82,28 +88,52 @@ Publish a release on GitHub with a tag like `v0.2.0`. The [Release workflow](.gi
 ## Develop
 
 ```sh
-cargo test                                   # behaviour through the real view
-NOTION_TOKEN=… cargo test live_writes -- --ignored   # every write against the real API (makes and trashes one page)
+cargo test --locked                           # UI, save recovery and local HTTP fixtures
+cargo build --locked
+python3 scripts/check-scenes.py --all        # checks login, layout, search and tooltips
 cargo run -- --list-scenes
 cargo run -- --snap out/page.png --scene page --theme dark --scale 2
 cargo run -- --script scripts/search-open.json --snap out/after.png --at mark:end
 ```
 
-Rune is pre-release: every Rune crate and the `[patch.crates-io]` table pin `dev` at `7415d79` (2026-12-11), the commit Notra UI is built against. The controls (buttons, menus, dialogs, inputs, switches, segmented controls, tooltips, the emoji picker) are [Notra UI](https://ui.usenotra.com)'s, through [notra-ui-rune](https://github.com/lassejlv/notra-ui-rune), in Runtion's own colours (`notra_theme` in `src/view.rs`); `src/ui.rs` draws Notra's popup card and rows for the pickers Notra has no component for. The sidebar, the window's layout and the page itself are Runtion's. Icons are [Lunicons](https://lunicons.app); `lunicons add <name> --format svg --dir assets/icons --size 16 --stroke 1.5`, then `python3 scripts/icons.py`.
+Rune is pre-release: every Rune crate and the `[patch.crates-io]` table pin `dev` at `7415d79` (2026-12-11), the commit Notra UI is built against. The controls (buttons, menus, dialogs, inputs, switches, segmented controls, tooltips, the emoji picker) are [Notra UI](https://ui.usenotra.com)'s, through [notra-ui-rune](https://github.com/lassejlv/notra-ui-rune), in Produktive's own colours (`notra_theme` in `src/view.rs`); `src/ui.rs` draws Notra's popup card and rows for the pickers Notra has no component for. The sidebar, the window's layout and the page itself are Produktive's.
+
+### Interface icons
+
+Choose **Settings → Appearance → Icon style** to switch between **Outline**, **Two-tone** (default) and **Solid**. The preview updates immediately and the choice stays on this computer. All three [Lunicons](https://lunicons.app) sets are bundled. Page emoji and custom images keep their original appearance.
+
+When adding a control, fetch the same icon in each style and regenerate the index. Replace `calendar` with the icon name.
+
+```sh
+lunicons add calendar --style two-tone --format svg --dir assets/icons --size 16 --color currentColor
+lunicons add calendar --style outline --format svg --dir assets/icons/outline --size 16 --color currentColor
+lunicons add calendar --style solid --format svg --dir assets/icons/solid --size 16 --color currentColor
+python3 scripts/icons.py
+python3 scripts/icons.py --check
+```
+
+### Source guide
+
 
 | File | What's in it |
 | --- | --- |
-| `src/main.rs` | State, every action, sync, shortcuts, scenes |
+| `src/main.rs` | State, actions, sync, shortcuts and scenes |
+| `src/local/` | Local workspaces, SQLx transactions, attachments, version conflicts and optional folder sync |
 | `src/notion.rs` | The Notion API: reading blocks and databases, every write |
-| `src/worker.rs` | Background reads, and the one ordered writer thread |
+| `src/worker.rs`, `src/worker/` | Background reads, stale responses, persistent write queue and retries |
+| `src/session.rs`, `src/saves.rs` | Drafts, ID changes, cache acknowledgments and save recovery |
+| `src/icons.rs` | Generated index of the three bundled icon styles |
+| `src/notifications.rs` | Notra toasts for errors, updates and actions such as Undo |
+| `src/tests.rs`, `src/tests/` | Behavior tests and local HTTP fixtures |
 | `src/cache.rs` | The offline copy on disk, and images |
 | `src/ui.rs` | Notra's popup card and rows for pickers with a search or a form |
 | `src/updater.rs` | Finding, checking and installing a newer release |
 | `src/secret.rs` | The token in the OS vault |
+| `src/login.rs`, `src/settings.rs` | Sign-in, adding workspaces and searchable settings |
 | `packaging/` | macOS signing, notarization and DMG scripts, app icon, Info.plist |
 | `src/view.rs` | Shell, sidebar, toolbar, menus, search, comments, dialogs |
 | `src/blocks.rs` | A page and its blocks |
 | `src/editing.rs` | Writing across blocks: Return, Backspace, arrows, Tab |
 | `src/editor.rs` | Notion rich text in the editor and back |
-| `src/database.rs` | A database as a table |
-| `src/demo.rs` | The demo workspace scenes and tests use |
+| `src/database.rs` | Database views, tables, boards, galleries, lists and calendars |
+| `src/demo.rs` | Test and rendering fixtures, excluded from standard release builds |

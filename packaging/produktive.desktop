@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Produktive
+Comment=Local notes, databases and Notion workspaces
+Exec=produktive
+Icon=produktive
+Categories=Office;Utility;
+Terminal=false
+StartupWMClass=produktive

@@ -55,6 +55,12 @@ fn blank(kind: &str) -> Cell {
     }
 }
 
+pub struct DeleteTarget {
+    database: String,
+    source: String,
+    pub column: Column,
+}
+
 impl Change {
     /// The data source update's `properties` that makes this change.
     pub fn to_json(&self, columns: &[Column]) -> Option<Value> {
@@ -99,9 +105,13 @@ impl App {
 
     /// Changes the open database's properties here and in Notion.
     pub fn change_schema(&mut self, change: Change) {
+        if self.locked() {
+            return;
+        }
         let Some(db) = self.current.clone() else {
             return;
         };
+        let local = self.is_local();
         let Some(Body::Database {
             columns,
             rows,
@@ -118,7 +128,11 @@ impl App {
         match &change {
             Change::Add { name, kind } => {
                 columns.push(Column {
-                    id: String::new(),
+                    id: if local {
+                        crate::local::new_id()
+                    } else {
+                        String::new()
+                    },
                     name: name.clone(),
                     kind: kind.clone(),
                     options: Vec::new(),
@@ -171,7 +185,9 @@ impl App {
             }
         }
         self.menu = None;
+        self.reconcile_rows(&db);
         self.send(Job::Schema {
+            view: self.db.view.clone(),
             db,
             source,
             props: json!(props),
@@ -269,15 +285,152 @@ impl App {
 
     pub fn ask_delete_column(&mut self, i: usize) {
         self.close_column();
-        self.confirm_prop = Some(i);
+        let Some(doc) = self.current_doc() else {
+            return;
+        };
+        let Body::Database {
+            columns, source, ..
+        } = &doc.body
+        else {
+            return;
+        };
+        let Some(column) = columns.get(i).filter(|c| c.kind != "title") else {
+            return;
+        };
+        self.confirm_prop = Some(DeleteTarget {
+            database: doc.id.clone(),
+            source: source.clone(),
+            column: column.clone(),
+        });
     }
 
     pub fn delete_column(&mut self) {
-        if let Some(i) = self.confirm_prop.take()
-            && self.db_columns().get(i).is_some_and(|c| c.kind != "title")
+        let Some(target) = self.confirm_prop.take() else {
+            return;
+        };
+        let Some(d) = self.current_doc().filter(|d| d.id == target.database) else {
+            return;
+        };
+        let Body::Database {
+            source, columns, ..
+        } = &d.body
+        else {
+            return;
+        };
+        let old = &target.column;
+        if source == &target.source
+            && let Some(column) = columns.iter().position(|c| {
+                c.kind != "title" && c.id == old.id && c.name == old.name && c.kind == old.kind
+            })
         {
-            self.change_schema(Change::Delete { column: i });
+            self.change_schema(Change::Delete { column });
+        } else {
+            self.say(
+                "That property changed. Reopen its menu to review the change.",
+                self.now,
+            );
         }
+    }
+
+    /// Keep a loaded row (including an open peek) in lockstep with its owning schema.
+    /// Filtered-out pages keep their values by stable ID when their property is renamed.
+    pub(crate) fn reconcile_rows(&mut self, db: &str) {
+        let Some(Body::Database {
+            columns,
+            rows,
+            source,
+            ..
+        }) = self.docs.get(db).map(|d| &d.body)
+        else {
+            return;
+        };
+        let mut pages = std::collections::HashSet::new();
+        pages.extend(
+            self.items
+                .iter()
+                .filter(|i| matches!(&i.parent,crate::Parent::Database(owner) if owner==db))
+                .map(|i| i.id.as_str()),
+        );
+        let mut by_id = std::collections::HashMap::new();
+        for row in rows {
+            pages.insert(&row.id);
+            by_id.insert(row.id.as_str(), &row.cells);
+        }
+        let mut changes = Vec::new();
+        for id in pages {
+            let Some(doc) = self.docs.get(id) else {
+                continue;
+            };
+            if doc.row_source.as_deref().is_some_and(|id| id != source) {
+                continue;
+            }
+            let Body::Page { props, .. } = &doc.body else {
+                continue;
+            };
+            let new_props = columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.kind != "title")
+                .map(|(i, c)| {
+                    let value = by_id
+                        .get(id)
+                        .and_then(|cells| cells.get(i))
+                        .cloned()
+                        .or_else(|| {
+                            let before = doc.schema.iter().find(|x| {
+                                x.kind == c.kind
+                                    && if c.id.is_empty() {
+                                        x.name == c.name
+                                    } else {
+                                        x.id == c.id
+                                    }
+                            })?;
+                            props
+                                .iter()
+                                .find(|(name, _)| name == &before.name)
+                                .map(|(_, value)| value.clone())
+                        })
+                        .unwrap_or_else(|| blank(&c.kind));
+                    (c.name.clone(), value)
+                })
+                .collect::<Vec<_>>();
+            changes.push((id.to_owned(), new_props));
+        }
+        let columns = columns.clone();
+        let source = source.clone();
+        for (page, values) in changes {
+            let Some(d) = self.docs.get_mut(&page) else {
+                continue;
+            };
+            if let Body::Page { props, .. } = &mut d.body {
+                *props = values;
+                d.schema.clone_from(&columns);
+                d.row_source = Some(source.clone());
+                if let Some(title) = columns.iter().find(|c| c.kind == "title") {
+                    d.title_prop.clone_from(&title.name);
+                }
+            }
+        }
+    }
+
+    /// The explicit Create action must not choose a partially matching existing option.
+    pub fn create_option(
+        &mut self,
+        page: Option<&str>,
+        name: &str,
+        multi: bool,
+        current: &[String],
+        now: f64,
+    ) {
+        if self.locked() || page.is_some_and(|id| self.read_only(id)) {
+            return;
+        }
+        let typed = self.option_query.text.trim().to_owned();
+        if typed.is_empty() {
+            return;
+        }
+        self.add_option(page, name, &typed);
+        self.submit_option(page, name, multi, current, now);
     }
 
     /// Return in a select menu's search, or its Create: picks the one option the search
@@ -291,6 +444,9 @@ impl App {
         current: &[String],
         now: f64,
     ) {
+        if self.locked() || page.is_some_and(|id| self.read_only(id)) {
+            return;
+        }
         let typed = self.option_query.text.trim().to_owned();
         let Some(col) = page
             .and_then(|p| self.column_of(p, name))
@@ -314,7 +470,7 @@ impl App {
             (Some((o, _)), _, _) | (None, Some((o, _)), None) => o.clone(),
             _ if col.kind == "status" => return,
             _ => {
-                self.add_option(&col.name, &typed);
+                self.add_option(page, &col.name, &typed);
                 typed
             }
         };
@@ -333,24 +489,76 @@ impl App {
         self.set_prop_on(page, name, value, now);
     }
 
-    /// Adds an option to property `name` here, wherever it's listed, ahead of Notion adding it.
-    fn add_option(&mut self, name: &str, option: &str) {
+    /// Only the owning data source and its open rows share select options.
+    fn add_option(&mut self, page: Option<&str>, name: &str, option: &str) {
+        let Some(page) = page.or(self.current.as_deref()) else {
+            return;
+        };
+        let Some(col) = self
+            .column_of(page, name)
+            .filter(|c| matches!(c.kind.as_str(), "select" | "multi_select"))
+        else {
+            return;
+        };
         let add = |c: &mut Column| {
-            if c.name == name && !c.options.iter().any(|(o, _)| o == option) {
+            if c.id == col.id
+                && c.name == col.name
+                && c.kind == col.kind
+                && !c
+                    .options
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case(option))
+            {
                 c.options.push((option.to_owned(), None));
             }
         };
-        for doc in self.docs.values_mut() {
-            doc.schema.iter_mut().for_each(add);
-            if let Body::Database { columns, .. } = &mut doc.body {
-                columns.iter_mut().for_each(add);
+        let page = page.to_owned();
+        let source = self
+            .docs
+            .get(&page)
+            .and_then(|d| d.row_source.clone())
+            .or_else(|| match &self.database_of(&page)?.body {
+                Body::Database { source, .. } => Some(source.clone()),
+                _ => None,
+            });
+        let owner = self.database_of(&page).map(|d| d.id.clone()).or_else(|| {
+            match &self.item(&page)?.parent {
+                crate::Parent::Database(id) => Some(id.clone()),
+                _ => None,
             }
+        });
+        if let Some(id) = &owner
+            && let Some(Body::Database {
+                columns,
+                source: db_source,
+                ..
+            }) = self.docs.get_mut(id).map(|d| &mut d.body)
+            && source.as_ref().is_none_or(|s| s == db_source)
+        {
+            columns.iter_mut().for_each(add);
+        }
+        for item in &self.items {
+            if matches!(&item.parent,crate::Parent::Database(db) if Some(db)==owner.as_ref())
+                && let Some(doc) = self.docs.get_mut(&item.id)
+                && doc
+                    .row_source
+                    .as_ref()
+                    .is_none_or(|s| source.as_ref() == Some(s))
+            {
+                doc.schema.iter_mut().for_each(add);
+            }
+        }
+        if let Some(doc) = self.docs.get_mut(&page) {
+            doc.schema.iter_mut().for_each(add);
         }
     }
 
     /// The header's +: a new property of `kind`, named for its type as Notion names it, with
     /// its menu open to rename it.
     pub fn add_property(&mut self, kind: &str, tx: &mut Tx) {
+        if self.locked() {
+            return;
+        }
         let base = type_name(kind).to_owned();
         let taken = |n: &str| {
             self.db_columns()

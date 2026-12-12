@@ -1,12 +1,12 @@
-//! Runtion: a native Notion client drawn by Rune. The sidebar is the workspace's page tree, the
+//! Produktive: a native Notion client drawn by Rune. The sidebar is the workspace's page tree, the
 //! main panel a page or a database, and Ctrl/⌘ K jumps anywhere. Pages are written to in place:
 //! to-dos tick, plain text edits, new lines take Notion's Markdown shortcuts, blocks turn into
-//! other blocks or go away, and pages are made, renamed and moved to the trash. Every write goes
-//! straight to Notion, and the last copy of the workspace stays on disk for offline reading.
+//! other blocks or go away, and pages are made, renamed and moved to the trash. An ordered queue
+//! sends edits to Notion. Confirmed copies and drafts are stored separately for offline use.
 //!
 //! ```sh
 //! NOTION_TOKEN=ntn_… cargo run --release   # your workspace
-//! cargo run                                # the built-in demo workspace
+//! cargo run                                # sign in or reopen the saved workspace
 //! cargo run -- --snap out/page.png --scene page --theme dark --scale 2
 //! ```
 
@@ -14,17 +14,23 @@ mod blocks;
 mod cache;
 mod code;
 mod database;
+#[cfg(any(test, debug_assertions, feature = "tooling"))]
 mod demo;
 mod editing;
 mod editor;
 mod export;
 mod filters;
 mod icons;
+mod local;
+mod login;
 mod mentions;
+mod notifications;
 mod notion;
 mod paste;
+mod saves;
 mod schema;
 mod secret;
+mod session;
 mod settings;
 mod style;
 mod tables;
@@ -62,13 +68,13 @@ static NEXT_TAB: LazyLock<Chord> = LazyLock::new(|| Chord::parse("ctrl+tab").exp
 static SETTINGS: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+,").expect("chord"));
 static PREV_TAB: LazyLock<Chord> = LazyLock::new(|| Chord::parse("ctrl+shift+tab").expect("chord"));
 
+// Keep existing preferences, account selection and recovery data across the rename.
 const PREFS_ID: &str = "dev.runtion";
-const NOTICE_SECS: f64 = 5.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sync {
-    /// No token: the built-in demo workspace.
-    Demo,
+    /// No saved or temporary connection. Only the login form is available.
+    SignedOut,
     Loading,
     Ready,
     Failed(String),
@@ -159,6 +165,8 @@ pub enum MenuAt {
     /// The database's Filter and Sort buttons' property lists.
     AddFilter,
     AddSort,
+    /// Saved views that need more room than the tab strip has.
+    Views,
     /// A column header's menu, by column, and the header's + for a new property.
     Column(usize),
     /// A code block's language menu.
@@ -205,7 +213,7 @@ pub enum Update {
     Idle,
     Checking,
     UpToDate,
-    /// A newer release, waiting for the person when automatic installs are off.
+    /// A newer release awaiting installation after a check.
     Available(updater::Release),
     Installing(String),
     /// Installed; it runs from the next start.
@@ -220,33 +228,35 @@ pub struct Updates {
 }
 
 impl Updates {
-    fn run(&self, release: Option<updater::Release>, install: bool) {
-        let done = std::sync::Arc::clone(&self.done);
-        let waker = std::sync::Arc::clone(&self.waker);
-        let _ = std::thread::Builder::new()
-            .name("runtion-update".into())
+    /// Discovering a release never starts an install. The UI makes that decision
+    /// after checking the current preference and how the check was started.
+    fn run(&self, install: Option<updater::Release>) {
+        let done = self.done.clone();
+        let wake = self.waker.clone();
+        let task = std::thread::Builder::new()
+            .name("produktive-update".into())
             .spawn(move || {
-                let post = |u: Update| {
-                    done.lock().expect("update results").push(u);
-                    waker();
-                };
-                let release = match release {
-                    Some(r) => r,
+                let result = match install {
+                    Some(r) => match updater::install(&r) {
+                        Ok(()) => Update::Ready(r.version),
+                        Err(e) => Update::Failed(e),
+                    },
                     None => match updater::check() {
-                        Ok(Some(r)) => r,
-                        Ok(None) => return post(Update::UpToDate),
-                        Err(e) => return post(Update::Failed(e)),
+                        Ok(Some(r)) => Update::Available(r),
+                        Ok(None) => Update::UpToDate,
+                        Err(e) => Update::Failed(e),
                     },
                 };
-                if !install {
-                    return post(Update::Available(release));
-                }
-                post(Update::Installing(release.version.clone()));
-                post(match updater::install(&release) {
-                    Ok(()) => Update::Ready(release.version),
-                    Err(e) => Update::Failed(e),
-                });
+                done.lock().expect("update results").push(result);
+                wake();
             });
+        if let Err(error) = task {
+            self.done
+                .lock()
+                .expect("update results")
+                .push(Update::Failed(error.to_string()));
+            (self.waker)();
+        }
     }
 
     fn take(&self) -> Vec<Update> {
@@ -254,11 +264,27 @@ impl Updates {
     }
 }
 
-/// The "Connect Notion" dialog.
+/// Shared secure form for the signed-out window and adding a workspace.
 pub struct Connect {
     pub edit: TextEdit,
     pub error: Option<String>,
     pub checking: bool,
+    pub help: bool,
+    focus: bool,
+}
+
+impl Connect {
+    fn new() -> Self {
+        let mut edit = TextEdit::new("");
+        edit.set_secure(true);
+        Self {
+            edit,
+            checking: false,
+            error: None,
+            help: false,
+            focus: true,
+        }
+    }
 }
 
 /// Where the token came from: the environment wins over the vault, and only a vault token can
@@ -267,26 +293,50 @@ pub struct Connect {
 pub enum TokenSource {
     Env,
     Vault,
+    /// The credential works, but its vault write failed.
+    Temporary,
 }
 
-/// What checking a pasted token found: the token and the owner's first name, a note when the
-/// vault refused it (the app still connects for this session), or why Notion said no.
+/// A validated credential, identity and the workspace where this attempt began.
 type Checked = Result<(String, notion::Me, Option<String>), String>;
 
+/// Locations removed from other documents, kept so Undo can restore their exact order.
+enum Detached {
+    Row {
+        db: String,
+        index: usize,
+        row: notion::Row,
+    },
+    Link {
+        page: String,
+        parent: Option<String>,
+        index: usize,
+        block: Block,
+    },
+}
+
 pub struct Trashed {
+    detached: Vec<Detached>,
     pub id: String,
     pub kind: Kind,
-    pub title: String,
     pub items: Vec<Item>,
-    pub until: f64,
+}
+
+#[derive(Clone, Copy)]
+enum OnOpen {
+    Rename,
+    NewRow,
+    NewTab,
 }
 
 pub struct App {
+    on_open: Option<(String, OnOpen)>,
     pub items: Vec<Item>,
     pub sync: Sync,
     pub first_name: Option<String>,
     pub expanded: HashSet<String>,
     pub sidebar: PaneState,
+    sidebar_hidden: std::cell::Cell<bool>,
     pub comments_pane: PaneState,
     /// The page or database in the main panel.
     pub current: Option<String>,
@@ -298,10 +348,15 @@ pub struct App {
     pub open_toggles: HashSet<String>,
     /// Toggles whose blocks are being read.
     pub loading_toggles: HashSet<String>,
+    toggle_errors: HashMap<String, String>,
+    peek_error: Option<String>,
     pub palette: Option<Palette>,
     pub menu: Option<MenuAt>,
     /// The "Turn into" submenu of the block menu.
     pub submenu: bool,
+    drafts: session::Drafts,
+    reading_files: Vec<paste::ReadingFile>,
+    pending_cache: session::PendingCache,
     pub draft: TextEdit,
     /// Where the next line goes: right after this block, or at the end of the page.
     pub draft_after: Option<String>,
@@ -324,9 +379,13 @@ pub struct App {
     pub recent: Vec<String>,
     /// A view's rows are on their way.
     pub view_loading: bool,
+    /// Rows reside on their database, so their active view must travel with them.
+    saved_views: HashMap<String, DbView>,
+    previous_view: Option<DbView>,
     /// The value being typed into the open filter.
     pub rule_edit: TextEdit,
     /// When to look whether the open page changed in Notion, and when to sync the sidebar.
+    now: f64,
     next_refresh: f64,
     next_sync: f64,
     /// A sync the app started itself, which shows no spinner and no error.
@@ -337,12 +396,16 @@ pub struct App {
     /// whether the settings window is open.
     pub default_look: style::PageLook,
     pub theme: settings::Theme,
+    pub icon_style: settings::IconStyle,
     pub startup: settings::Startup,
     pub settings_open: bool,
+    pub settings_pane: settings::Pane,
+    pub settings_search: TextEdit,
     /// The workspaces connected on this computer, each with its token in the vault: id and name.
     pub workspaces: Vec<(String, String)>,
     /// The one showing.
     pub workspace: Option<String>,
+    temporary_name: Option<String>,
     /// A token saved before workspaces had their own vault entries, moved to its own on sync.
     legacy_token: Option<String>,
     /// Undo and redo across the page's blocks.
@@ -376,7 +439,7 @@ pub struct App {
     pub title_edit: Option<TextEdit>,
     pub confirm_trash: Option<String>,
     /// The column whose deletion waits for a yes.
-    pub confirm_prop: Option<usize>,
+    pub confirm_prop: Option<schema::DeleteTarget>,
     /// The name typed into an open column menu.
     pub col_name: TextEdit,
     /// What's typed into an open select menu: narrows the choices, or names a new one.
@@ -418,7 +481,10 @@ pub struct App {
     pub cell_standin: Option<((String, usize), TextEdit)>,
     /// Display math, drawn off the UI thread; it wakes the window when a render finishes.
     pub math: rune_kit::math::Client,
-    pub notice: Option<(String, f64)>,
+    save_problem: Option<String>,
+    confirm_exit: Option<saves::Exit>,
+    disconnect_prompt: Option<bool>,
+    pub(crate) notice: Option<notifications::Stack>,
     /// The code block whose Copy just ran, showing "Copied" until `copied_until`.
     pub copied: Option<String>,
     pub copied_until: f64,
@@ -426,6 +492,7 @@ pub struct App {
     /// Scenes set this to render the translucent look headless, where nothing blurs the desktop.
     pub assume_blur: bool,
     pub update: Update,
+    automatic_check: bool,
     /// Install updates as soon as they're found.
     pub auto_update: bool,
     updates: Option<Updates>,
@@ -437,6 +504,8 @@ pub struct App {
     image_cache: Option<ImageCache>,
     prefs: Prefs,
     worker: Option<Worker>,
+    local: Option<local::Session>,
+    opening_local: Option<local::Opening>,
     seq: u64,
     temp: u64,
 }
@@ -444,10 +513,12 @@ pub struct App {
 impl App {
     fn new() -> App {
         App {
+            on_open: None,
             items: Vec::new(),
-            sync: Sync::Loading,
+            sync: Sync::SignedOut,
             first_name: None,
             expanded: HashSet::new(),
+            sidebar_hidden: std::cell::Cell::new(false),
             sidebar: PaneState::new(264.0).range(200.0, 420.0),
             comments_pane: PaneState::new(320.0).range(260.0, 480.0).collapsed(),
             current: None,
@@ -458,9 +529,14 @@ impl App {
             forward: Vec::new(),
             open_toggles: HashSet::new(),
             loading_toggles: HashSet::new(),
+            toggle_errors: HashMap::new(),
+            peek_error: None,
             palette: None,
             menu: None,
             submenu: false,
+            drafts: session::Drafts::default(),
+            reading_files: Vec::new(),
+            pending_cache: session::PendingCache::default(),
             draft: TextEdit::new(""),
             draft_after: None,
             editing: None,
@@ -472,20 +548,27 @@ impl App {
             favorites: Vec::new(),
             recent: Vec::new(),
             view_loading: false,
+            saved_views: HashMap::new(),
+            previous_view: None,
             rule_edit: TextEdit::new(""),
             confirm_prop: None,
             col_name: TextEdit::new(""),
             option_query: TextEdit::new(""),
+            now: 0.0,
             next_refresh: 0.0,
             next_sync: 0.0,
             quiet_sync: false,
             page_looks: HashMap::new(),
             default_look: style::PageLook::default(),
             theme: settings::Theme::System,
+            icon_style: settings::IconStyle::default(),
             startup: settings::Startup::LastPage,
             settings_open: false,
+            settings_pane: settings::Pane::All,
+            settings_search: TextEdit::new(""),
             workspaces: Vec::new(),
             workspace: None,
+            temporary_name: None,
             legacy_token: None,
             history: undo::History::default(),
             view_runs: std::cell::Cell::new(0),
@@ -525,16 +608,20 @@ impl App {
             cell_edit: None,
             cell_standin: None,
             math: rune_kit::math::Client::default(),
+            save_problem: None,
+            confirm_exit: None,
+            disconnect_prompt: None,
             notice: None,
             copied: None,
             copied_until: 0.0,
             translucent: true,
             assume_blur: false,
             update: Update::Idle,
+            automatic_check: false,
             auto_update: true,
             updates: None,
             next_update_check: 0.0,
-            connect: None,
+            connect: Some(Connect::new()),
             token_source: None,
             checked: std::sync::Arc::default(),
             waker: None,
@@ -544,17 +631,21 @@ impl App {
             saved_window: None,
             window_moved_at: 0.0,
             worker: None,
+            local: None,
+            opening_local: None,
             seq: 0,
             temp: 0,
         }
     }
 
-    /// The demo workspace with Home open: the state scenes and tests start from.
+    /// An isolated workspace for test and renderer fixtures only.
+    #[cfg(any(test, debug_assertions, feature = "tooling"))]
     fn demo() -> App {
         let mut s = App::new();
         s.comments
             .insert("h-t3".into(), Comments::Ready(demo::block_comments()));
-        s.sync = Sync::Demo;
+        s.sync = Sync::Ready;
+        s.connect = None;
         s.items = demo::items();
         s.people = demo::people();
         s.first_name = Some("Lasse".into());
@@ -563,19 +654,21 @@ impl App {
         s
     }
 
-    /// The window's first state: settings from the last session, and the demo workspace until
-    /// `setup` finds a token and starts syncing.
+    /// No document is visible until setup identifies the launch credential.
     fn launch() -> App {
         // Scenes, snapshots and scripts start from nothing, so every render is the same and none
         // of them touch the settings a real session keeps.
-        let rendering =
-            std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--scene" | "--script"));
+        let rendering = rendering();
         let prefs = if rendering {
             Prefs::memory()
         } else {
             Prefs::open(PREFS_ID)
         };
-        let mut s = App::demo();
+        let mut s = App::new();
+        #[cfg(any(test, debug_assertions, feature = "tooling"))]
+        if std::env::args().any(|a| matches!(a.as_str(), "--scene" | "--script")) {
+            s = App::demo();
+        }
         s.translucent = prefs.get("translucent").unwrap_or(true);
         s.auto_update = prefs.get("auto_update").unwrap_or(true);
         if let Some(w) = prefs.get::<f32>("sidebar") {
@@ -584,8 +677,11 @@ impl App {
         s.favorites = prefs.get("favorites").unwrap_or_default();
         s.recent = prefs.get("recent").unwrap_or_default();
         s.page_looks = prefs.get("page_looks").unwrap_or_default();
+        s.forget_temporary_preferences();
         s.default_look = prefs.get("default_look").unwrap_or_default();
         s.theme = prefs.get("theme").unwrap_or_default();
+        s.icon_style = prefs.get("icon_style").unwrap_or_default();
+        crate::ui::use_icon_style(s.icon_style);
         s.startup = prefs.get("startup").unwrap_or_default();
         s.workspaces = prefs.get("workspaces").unwrap_or_default();
         s.workspace = prefs.get("workspace");
@@ -603,24 +699,25 @@ impl App {
             .filter(|t| !t.is_empty())
     }
 
-    /// Changes waiting for Notion to be reachable again, while the oldest can't get through.
-    pub fn waiting_writes(&self) -> Option<usize> {
-        self.worker.as_ref().and_then(Worker::waiting)
-    }
-
-    fn send(&self, job: Job) {
+    fn send(&mut self, job: Job) {
+        if let Some(local) = &mut self.local {
+            local.changed(job);
+            return;
+        }
+        if self.worker.is_some() && job.is_write() {
+            self.track_write(&job);
+        }
         if let Some(w) = &self.worker {
             w.send(job);
         }
     }
 
     fn next_temp(&mut self) -> String {
+        if self.is_local() {
+            return local::new_id();
+        }
         self.temp += 1;
         format!("local-{}", self.temp)
-    }
-
-    fn say(&mut self, msg: impl Into<String>, now: f64) {
-        self.notice = Some((msg.into(), now + NOTICE_SECS));
     }
 
     pub fn item(&self, id: &str) -> Option<&Item> {
@@ -699,11 +796,7 @@ impl App {
         if self.current.as_deref() == Some(id) {
             return;
         }
-        self.commit_edit();
-        self.commit_code();
-        self.commit_cell();
-        self.commit_title();
-        self.prop_edit = None;
+        self.flush_document_inputs();
         self.peek = None;
         self.comment_on = None;
         self.history.clear();
@@ -714,12 +807,18 @@ impl App {
             self.forward.clear();
         }
         self.current = Some(id.to_owned());
+        self.on_open = None;
         self.palette = None;
         self.menu = None;
-        self.draft = TextEdit::new("");
-        self.draft_after = None;
-        self.db = DbView::default();
-        self.db_filter = TextEdit::new("");
+        self.restore_drafts(id);
+        self.previous_view = None;
+        self.view_loading = false;
+        self.confirm_prop = None;
+        self.db = self.saved_views.get(id).cloned().unwrap_or_default();
+        if let Some(Body::Database { result_view, .. }) = self.docs.get(id).map(|d| &d.body) {
+            self.db.view.clone_from(result_view);
+        }
+        self.db_filter = TextEdit::new(self.db.filter.as_str());
         for a in self
             .ancestors(id)
             .into_iter()
@@ -740,11 +839,26 @@ impl App {
     }
 
     fn fetch(&mut self, id: &str) {
+        // Even a local page supersedes any foreground read still in flight.
+        self.seq += 1;
+        if self.is_local() {
+            self.load = if self.docs.contains_key(id) {
+                Load::Idle
+            } else {
+                Load::Failed("This local page is unavailable.".into())
+            };
+            self.want_images(id);
+            return;
+        }
+        if id.starts_with("local-") {
+            self.load = Load::Idle;
+            return;
+        }
         let kind = self.kind_of(id);
         if self.worker.is_some() {
-            self.seq += 1;
             self.load = Load::Loading;
             self.send(Job::Open {
+                view: self.db.view.clone(),
                 seq: self.seq,
                 id: id.to_owned(),
                 kind,
@@ -752,6 +866,7 @@ impl App {
             return;
         }
         self.load = Load::Idle;
+        #[cfg(any(test, debug_assertions, feature = "tooling"))]
         if !self.docs.contains_key(id) {
             let fallback = self.item(id).map(|i| Doc {
                 id: i.id.clone(),
@@ -760,6 +875,7 @@ impl App {
                 url: i.url.clone(),
                 cover: None,
                 title_prop: "title".into(),
+                row_source: None,
                 schema: Vec::new(),
                 body: Body::Page {
                     props: Vec::new(),
@@ -780,25 +896,32 @@ impl App {
     /// Opens a database row in the side peek, beside the database, loading it if it isn't.
     pub fn open_peek(&mut self, id: &str) {
         self.menu = None;
-        self.commit_prop_edit(0.0);
+        self.commit_prop_edit(self.now);
+        self.commit_peek_title();
+        self.peek_error = None;
         self.peek = Some(id.to_owned());
         if self.docs.contains_key(id) {
             return;
         }
         if self.worker.is_some() {
             self.send(Job::Open {
+                view: None,
                 seq: 0,
                 id: id.to_owned(),
                 kind: Kind::Page,
             });
-        } else if let Some(d) = demo::doc(id) {
-            self.docs.insert(id.to_owned(), d);
+        } else {
+            #[cfg(any(test, debug_assertions, feature = "tooling"))]
+            if let Some(d) = demo::doc(id) {
+                self.docs.insert(id.to_owned(), d);
+            }
         }
     }
 
     pub fn close_peek(&mut self) {
-        self.commit_prop_edit(0.0);
+        self.commit_prop_edit(self.now);
         self.commit_peek_title();
+        self.peek_error = None;
         self.peek = None;
     }
 
@@ -886,12 +1009,16 @@ impl App {
 
     pub fn open_row(&mut self, id: &str) {
         if self.item(id).is_none() {
-            let row = match self.current_doc().map(|d| &d.body) {
-                Some(Body::Database { rows, .. }) => rows.iter().find(|r| r.id == id).cloned(),
-                _ => None,
+            let Some(database) = self.database_of(id) else {
+                return;
             };
-            let Some(r) = row else { return };
-            let db = self.current.clone().unwrap_or_default();
+            let Body::Database { rows, .. } = &database.body else {
+                return;
+            };
+            let Some(r) = rows.iter().find(|r| r.id == id).cloned() else {
+                return;
+            };
+            let db = database.id.clone();
             self.items.push(Item {
                 id: r.id.clone(),
                 kind: Kind::Page,
@@ -904,9 +1031,44 @@ impl App {
         self.navigate(id, true);
     }
 
+    fn editing_document(&self) -> bool {
+        self.editing.is_some()
+            || self.code_edit.is_some()
+            || self.cell_edit.is_some()
+            || self.title_edit.is_some()
+            || self.prop_edit.is_some()
+            || self.peek_title.is_some()
+    }
+
+    fn flush_document_inputs(&mut self) {
+        if self.current.is_some() {
+            self.remember_drafts();
+            self.save_drafts();
+        }
+        if let Some(d) = self
+            .current_doc()
+            .filter(|d| matches!(d.body, Body::Database { .. }))
+        {
+            let id = d.id.clone();
+            self.close_filter();
+            let view = if self.view_loading {
+                self.previous_view.as_ref().unwrap_or(&self.db)
+            } else {
+                &self.db
+            };
+            self.saved_views.insert(id, view.clone());
+        }
+        self.commit_edit();
+        self.commit_code();
+        self.commit_cell();
+        self.commit_title();
+        self.commit_peek_title();
+        self.commit_prop_edit(self.now);
+    }
+
     pub fn go_back(&mut self) {
         if let Some(prev) = self.back.pop() {
-            if let Some(cur) = self.current.take() {
+            if let Some(cur) = self.current.clone() {
                 self.forward.push(cur);
             }
             self.navigate(&prev, false);
@@ -915,17 +1077,30 @@ impl App {
 
     pub fn go_forward(&mut self) {
         if let Some(next) = self.forward.pop() {
-            if let Some(cur) = self.current.take() {
+            if let Some(cur) = self.current.clone() {
                 self.back.push(cur);
             }
             self.navigate(&next, false);
         }
     }
 
+    fn retry_media(&mut self) {
+        self.images
+            .retain(|_, entry| !matches!(entry,Err(e) if !e.is_empty()));
+        self.toggle_errors.clear();
+        self.asked_inline.clear();
+    }
+
     pub fn reload(&mut self) {
         self.menu = None;
+        self.retry_media();
+        if let Some(local) = &mut self.local {
+            local.cloud.request();
+        }
         if self.worker.is_some() {
-            self.sync = Sync::Loading;
+            if !self.needs_reconnect() {
+                self.sync = Sync::Loading;
+            }
             self.send(Job::Sync);
         }
         if let Some(id) = self.current.clone() {
@@ -941,6 +1116,7 @@ impl App {
 
     pub fn toggle_block(&mut self, id: &str) {
         if !self.open_toggles.remove(id) {
+            self.toggle_errors.remove(id);
             self.open_toggles.insert(id.to_owned());
             if let Some(page) = self.current.clone() {
                 self.load_toggles(&page);
@@ -955,16 +1131,27 @@ impl App {
         };
         fn walk(bs: &[Block], open: &HashSet<String>, out: &mut Vec<String>) {
             for b in bs {
-                if b.unloaded && open.contains(&b.id) {
-                    out.push(b.id.clone());
+                let folded = matches!(
+                    b.kind,
+                    BlockKind::Toggle(_) | BlockKind::Heading { toggle: true, .. }
+                );
+                if folded && !open.contains(&b.id) {
+                    continue;
                 }
-                walk(&b.children, open, out);
+                if b.unloaded {
+                    out.push(b.id.clone());
+                } else {
+                    walk(&b.children, open, out);
+                }
             }
         }
         let mut want = Vec::new();
         walk(blocks, &self.open_toggles, &mut want);
         for block in want {
-            if self.worker.is_some() && self.loading_toggles.insert(block.clone()) {
+            if self.worker.is_some()
+                && !self.toggle_errors.contains_key(&block)
+                && self.loading_toggles.insert(block.clone())
+            {
                 self.send(Job::Children {
                     page: page.to_owned(),
                     block,
@@ -977,19 +1164,16 @@ impl App {
         self.translucent = !self.translucent;
         self.menu = None;
         if let Err(e) = self.prefs.set("translucent", &self.translucent) {
-            self.notice = Some((format!("Couldn't save the setting: {e}"), f64::MAX));
+            self.say(format!("Couldn’t save the setting. {e}"), self.now);
         }
     }
 
     pub fn open_connect(&mut self, tx: &mut Tx) {
         self.menu = None;
-        let mut edit = TextEdit::new("");
-        edit.set_secure(true);
-        edit.focused = true;
+        self.cancel_connect();
         self.connect = Some(Connect {
-            edit,
-            error: None,
-            checking: false,
+            focus: false,
+            ..Connect::new()
         });
         tx.focus("connect-token", false);
     }
@@ -997,7 +1181,7 @@ impl App {
     /// Checks the pasted token with Notion off the UI thread, then saves it to the vault.
     pub fn submit_connect(&mut self) {
         let Some(c) = &mut self.connect else { return };
-        if c.checking {
+        if c.checking || self.opening_local.is_some() {
             return;
         }
         let token = c.edit.text.trim().to_owned();
@@ -1010,32 +1194,250 @@ impl App {
                 Some("That doesn't look like an integration secret. They start with ntn_.".into());
             return;
         }
+        if rendering() {
+            c.error = Some("Sign in from a regular Produktive window.".into());
+            return;
+        }
         c.checking = true;
         c.error = None;
         let (out, waker) = (std::sync::Arc::clone(&self.checked), self.waker.clone());
-        let _ = std::thread::Builder::new().name("runtion-connect".into()).spawn(move || {
-            let result = notion::Client::new(token.clone()).me().map(|me| {
-                let note = secret::save_for(&me.workspace_id, &token).err().map(|e| format!("Connected, but {} didn't keep the token ({e}), so you'll paste it again next time.", secret::vault_name()));
-                (token, me, note)
+        let origin = self.workspace.clone();
+        let task = std::thread::Builder::new()
+            .name("produktive-connect".into())
+            .spawn(move || {
+                let result = notion::Client::new(token.clone()).me().and_then(|me| {
+                    if me.workspace_id.is_empty() {
+                        return Err("Notion did not return a workspace ID.".into());
+                    }
+                    Ok((token, me, origin))
+                });
+                out.lock().expect("connect results").push(result);
+                if let Some(w) = waker {
+                    w();
+                }
             });
-            out.lock().expect("connect results").push(result);
-            if let Some(w) = waker {
-                w();
-            }
-        });
+        if let Err(e) = task {
+            c.checking = false;
+            c.error = Some(format!("Couldn't check the connection. {e}"));
+        }
     }
 
-    /// Switches from the demo (or another workspace) to the one behind `token`.
+    pub(crate) fn cancel_connect(&mut self) {
+        self.connect = (self.sync == Sync::SignedOut).then(Connect::new);
+        // A late response can only write to its own abandoned mailbox.
+        self.checked = std::sync::Arc::default();
+    }
+
+    fn can_change_workspace(&mut self, now: f64) -> bool {
+        if !self.prepare_to_leave(now) {
+            self.say(
+                "Can’t change workspaces while this one has unsent edits.",
+                now,
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Only a verified credential for the exact same workspace may resume
+    /// paused writes. An unrelated connection must start with an empty queue.
+    fn accept_connection(
+        &mut self,
+        token: String,
+        me: notion::Me,
+        now: f64,
+        save: impl FnOnce(&str, &str) -> Result<(), String>,
+    ) {
+        let same_workspace = self.workspace.as_deref() == Some(&me.workspace_id)
+            && !me.workspace_id.is_empty()
+            && self.worker.is_some();
+        let can_leave = self.prepare_to_leave(now);
+        let renew = same_workspace
+            && self
+                .save_problem
+                .as_ref()
+                .is_some_and(|e| e.contains(notion::AUTH_ERROR))
+            && self.worker.as_ref().is_some_and(Worker::paused);
+        if !can_leave && !renew {
+            if let Some(c) = &mut self.connect {
+                c.checking = false;
+                c.error = Some(
+                    "This workspace has unsent edits. Reconnect to the same workspace to retry."
+                        .into(),
+                );
+            }
+            return;
+        }
+        if renew
+            && let Some(worker) = &mut self.worker
+            && let Err(error) = worker.bind_verified_workspace(&me.workspace_id)
+        {
+            if let Some(form) = &mut self.connect {
+                form.checking = false;
+                form.error = Some(format!("Couldn’t transfer pending changes. {error}"));
+            }
+            return;
+        }
+        self.cancel_connect();
+        self.legacy_token = None;
+        let result = save(&me.workspace_id, &token);
+        let source = if result.is_ok() {
+            self.remember_workspace(&me);
+            self.set_workspace(Some(me.workspace_id.clone()));
+            TokenSource::Vault
+        } else {
+            // A one-session credential must not change the default vault entry.
+            self.workspace = Some(me.workspace_id.clone());
+            TokenSource::Temporary
+        };
+        if renew && let Some(worker) = &mut self.worker {
+            worker.renew(token);
+            self.token_source = Some(source);
+            self.temporary_name = None;
+            self.offline = false;
+            self.quiet_sync = false;
+            self.sync = Sync::Ready;
+            self.loading_toggles.clear();
+            self.scanned.clear();
+            self.asked_inline.clear();
+            self.images.retain(|_, entry| entry.is_ok());
+            self.comments.retain(|_, v| matches!(v, Comments::Ready(_)));
+            if self.view_loading {
+                self.db = self.previous_view.take().unwrap_or_default();
+                self.db_filter = TextEdit::new(self.db.filter.as_str());
+                self.view_loading = false;
+            }
+            self.pending_cache.workspace_changed();
+            self.save_drafts();
+            self.save_failed(worker::RECONNECTED.into());
+            self.next_sync = now + 1.0;
+            self.next_refresh = now + 1.0;
+            if self.current_doc().is_none()
+                && let Some(id) = self.current.clone()
+            {
+                self.fetch(&id);
+            } else {
+                self.load = Load::Idle;
+            }
+            if self
+                .peek
+                .as_ref()
+                .is_some_and(|id| !self.docs.contains_key(id))
+            {
+                self.peek_error = Some("Reconnected. Reload this row.".into());
+            }
+            if self.comments_pane.is_open() {
+                self.load_comments();
+            }
+        } else {
+            let carry = same_workspace.then(|| std::mem::take(&mut self.drafts));
+            self.go_live(token, source);
+            if let Some(drafts) = carry {
+                self.drafts = drafts;
+            }
+        }
+        if me.first_name.is_some() {
+            self.first_name = me.first_name;
+        }
+        if let Err(e) = result {
+            self.temporary_name = Some(me.workspace_name);
+            self.say(
+                format!(
+                    "Connected for this session. {} couldn’t save this token. {e}",
+                    secret::vault_name()
+                ),
+                now,
+            );
+        }
+    }
+
+    /// Opens a workspace using the verified token or the saved launch credential.
     fn go_live(&mut self, token: String, source: TokenSource) {
         let Some(waker) = self.waker.clone() else {
             return;
         };
-        let w = Worker::start(token, waker);
+        let workspace = if source == TokenSource::Env {
+            None
+        } else {
+            self.workspace.as_deref()
+        };
+        // The previous, already flushed session may own this same workspace.
+        // Release its lease before opening the replacement connection.
+        self.local = None;
+        self.opening_local = None;
+        self.worker = None;
+        let w = Worker::start(token, workspace, waker);
         w.send(Job::Sync);
         w.send(Job::People);
         self.worker = Some(w);
         self.token_source = Some(source);
         self.sync = Sync::Loading;
+        self.clear_session();
+        if source == TokenSource::Env {
+            self.workspace = None;
+        }
+    }
+
+    fn forget_temporary_preferences(&mut self) {
+        self.favorites.retain(|p| !p.starts_with("local-"));
+        self.recent.retain(|p| !p.starts_with("local-"));
+        self.page_looks.retain(|p, _| !p.starts_with("local-"));
+    }
+
+    fn clear_session(&mut self) {
+        self.cancel_connect();
+        self.forget_temporary_preferences();
+        self.disconnect_prompt = None;
+        self.settings_open = false;
+        self.on_open = None;
+        self.people.clear();
+        self.drafts = session::Drafts::default();
+        self.reading_files.clear();
+        self.pending_cache = session::PendingCache::default();
+        self.comment_on = None;
+        self.comment_edit = None;
+        self.comment_draft = TextEdit::new("");
+        self.comments_pane.set_open(false);
+        self.draft = TextEdit::new("");
+        self.draft_after = None;
+        self.trashed = None;
+        self.confirm_trash = None;
+        self.confirm_prop = None;
+        self.menu = None;
+        self.palette = None;
+        self.standin = None;
+        self.code_standin = None;
+        self.cell_standin = None;
+        self.code_edit = None;
+        self.cell_edit = None;
+        self.prop_edit = None;
+        self.peek = None;
+        self.peek_title = None;
+        self.link_draft = None;
+        self.drag = None;
+        self.card_drag = None;
+        self.slash_closed = None;
+        self.mention_closed = None;
+        self.loading_toggles.clear();
+        self.toggle_errors.clear();
+        self.peek_error = None;
+        self.open_toggles.clear();
+        self.asked_inline.clear();
+        self.scanned.clear();
+        self.saved_views.clear();
+        self.previous_view = None;
+        self.view_loading = false;
+        self.db = DbView::default();
+        self.db_filter = TextEdit::new("");
+        self.quiet_sync = false;
+        self.next_sync = 0.0;
+        self.next_refresh = 0.0;
+        self.load = Load::Idle;
+        self.offline = false;
+        self.notice = None;
+        self.save_problem = None;
+        self.confirm_exit = None;
+        self.temporary_name = None;
         self.items.clear();
         self.docs.clear();
         self.images.clear();
@@ -1072,8 +1474,11 @@ impl App {
 
     /// The name the sidebar's workspace row shows.
     pub fn workspace_name(&self) -> String {
-        if self.sync == Sync::Demo {
-            return "Demo workspace".into();
+        if self.is_local() {
+            return "Local workspace".into();
+        }
+        if let Some(name) = &self.temporary_name {
+            return name.clone();
         }
         self.workspace
             .as_ref()
@@ -1084,7 +1489,11 @@ impl App {
     /// Shows another connected workspace, with its own token from the vault.
     pub fn switch_workspace(&mut self, ws: &str, now: f64) {
         self.menu = None;
-        if self.workspace.as_deref() == Some(ws) && self.sync != Sync::Demo {
+        if self.workspace.as_deref() == Some(ws) && self.sync != Sync::SignedOut {
+            return;
+        }
+        if ws == local::ID {
+            self.open_local();
             return;
         }
         let Some(token) = secret::load_for(ws) else {
@@ -1097,63 +1506,84 @@ impl App {
             );
             return;
         };
-        self.commit_edit();
-        self.commit_title();
+        if !self.can_change_workspace(now) {
+            return;
+        }
+        self.legacy_token = None;
         self.set_workspace(Some(ws.to_owned()));
         self.go_live(token, TokenSource::Vault);
     }
 
-    /// Forgets the saved token and goes back to the demo workspace.
+    /// Do not change the active account until the vault confirms removal.
     pub fn disconnect(&mut self, now: f64) {
         self.menu = None;
-        let gone = self.workspace.take();
-        let forgot = match &gone {
-            Some(ws) => secret::forget_for(ws).and_then(|()| secret::forget()),
-            None => secret::forget(),
-        };
-        if let Some(ws) = &gone {
-            self.workspaces.retain(|w| &w.0 != ws);
-            let _ = self.prefs.set("workspaces", &self.workspaces);
-        }
-        self.set_workspace(None);
-        if forgot.is_ok()
-            && let Some(next) = self.workspaces.first().map(|w| w.0.clone())
-        {
-            self.switch_workspace(&next, now);
-            self.say("Disconnected. Its token is gone from this computer.", now);
+        if self.token_source != Some(TokenSource::Vault) || !self.can_change_workspace(now) {
             return;
         }
-        if let Err(e) = forgot {
+        let result = match &self.workspace {
+            Some(ws) => secret::forget_for(ws),
+            None => secret::forget(),
+        };
+        self.finish_disconnect(result, now);
+    }
+
+    fn finish_disconnect(&mut self, result: Result<(), String>, now: f64) {
+        if let Err(e) = result {
             self.say(
                 format!(
-                    "Couldn't remove the token from {}: {e}",
+                    "Couldn't remove the token from {}. {e}",
                     secret::vault_name()
                 ),
                 now,
             );
             return;
         }
-        let _ = self.prefs.set("last", &"");
+        let clear = self.disconnect_prompt.take().unwrap_or(false);
+        let cache_error = if clear {
+            self.worker
+                .as_ref()
+                .and_then(Worker::cache)
+                .ok_or_else(|| "The cache is unavailable.".to_string())
+                .and_then(cache::Store::clear_downloads)
+                .err()
+        } else {
+            None
+        };
+        if let Some(ws) = self.workspace.take() {
+            self.workspaces.retain(|w| w.0 != ws);
+            let _ = self.prefs.set("workspaces", &self.workspaces);
+        }
+        self.set_workspace(None);
+        self.legacy_token = None;
         self.worker = None;
         self.token_source = None;
-        self.sync = Sync::Demo;
-        self.items = demo::items();
-        self.people = demo::people();
-        self.docs.clear();
-        self.comments.clear();
-        self.current = None;
-        self.back.clear();
-        self.forward.clear();
-        self.first_name = Some("Lasse".into());
-        self.navigate("home", false);
-        self.say("Disconnected. The token is gone from this computer.", now);
+        self.clear_session();
+        if let Some((id, token)) = self
+            .workspaces
+            .iter()
+            .find_map(|(id, _)| secret::load_for(id).map(|token| (id.clone(), token)))
+        {
+            self.set_workspace(Some(id));
+            self.go_live(token, TokenSource::Vault);
+        } else {
+            self.sync = Sync::SignedOut;
+            self.connect = Some(Connect::new());
+        }
+        if let Some(error) = cache_error {
+            self.say(
+                format!("Disconnected. Could not clear all downloads. {error}"),
+                now,
+            );
+        } else {
+            self.info("Disconnected. The saved token was removed.", now);
+        }
     }
 
-    /// "Check for updates": looks now, and installs what it finds.
+    /// "Check now" only checks. Installation is always a separate user action here.
     pub fn check_for_updates(&mut self, now: f64) {
         self.menu = None;
         if !updater::enabled() {
-            self.say("Updates are off in development builds.", now);
+            self.info("Updates are disabled in this build.", now);
             return;
         }
         if matches!(
@@ -1163,16 +1593,23 @@ impl App {
             return;
         }
         if let Some(u) = &self.updates {
+            self.automatic_check = false;
             self.update = Update::Checking;
-            u.run(None, true);
+            u.run(None);
+            self.update_toast(now);
         }
+    }
+
+    fn should_auto_install(&self) -> bool {
+        self.automatic_check && self.auto_update && matches!(self.update, Update::Available(_))
     }
 
     pub fn install_update(&mut self) {
         if let (Update::Available(r), Some(u)) = (&self.update, &self.updates) {
             let r = r.clone();
             self.update = Update::Installing(r.version.clone());
-            u.run(Some(r), true);
+            u.run(Some(r));
+            self.update_toast(self.now);
         }
     }
 
@@ -1182,7 +1619,21 @@ impl App {
         let _ = self.prefs.set("auto_update", &self.auto_update);
     }
 
+    /// The split view may temporarily hide a docked sidebar on a narrow screen.
+    /// If the user asks for it, trade the inspector for it instead of toggling a hidden state.
+    fn sidebar_control(&mut self) -> &mut PaneState {
+        if self.sidebar_hidden.replace(false) {
+            self.close_peek();
+            self.comments_pane.set_open(false);
+            self.sidebar.set_open(false);
+        }
+        &mut self.sidebar
+    }
+
     pub fn toggle_comments(&mut self) {
+        if self.sync == Sync::SignedOut {
+            return;
+        }
         self.menu = None;
         self.comments_pane.toggle();
         if self.comments_pane.is_open() {
@@ -1198,7 +1649,10 @@ impl App {
     /// A block's comments in the pane, from its margin marker or its menu's Comment.
     pub fn comment_on_block(&mut self, id: &str, tx: &mut Tx) {
         self.menu = None;
+        self.remember_comment();
+        self.save_drafts();
         self.comment_on = Some(id.to_owned());
+        self.restore_comment();
         self.comments_pane.set_open(true);
         self.peek = None;
         self.load_comments();
@@ -1207,7 +1661,10 @@ impl App {
 
     /// Back to the page's own comments.
     pub fn page_comments(&mut self) {
+        self.remember_comment();
+        self.save_drafts();
         self.comment_on = None;
+        self.restore_comment();
         self.load_comments();
     }
 
@@ -1218,17 +1675,23 @@ impl App {
         if self.comment_on.is_none() && self.kind_of(&page) == Kind::Database {
             return;
         }
-        if self.worker.is_some() {
+        if self.is_local() || page.starts_with("local-") {
+            self.comments
+                .entry(page)
+                .or_insert_with(|| Comments::Ready(Vec::new()));
+        } else if self.worker.is_some() {
             self.comments
                 .entry(page.clone())
                 .or_insert(Comments::Loading);
             self.send(Job::Comments { page });
         } else {
+            #[cfg(any(test, debug_assertions, feature = "tooling"))]
             let demo = if self.comment_on.is_some() {
                 Vec::new()
             } else {
                 demo::comments()
             };
+            #[cfg(any(test, debug_assertions, feature = "tooling"))]
             self.comments
                 .entry(page)
                 .or_insert_with(|| Comments::Ready(demo));
@@ -1264,6 +1727,13 @@ impl App {
     }
 
     pub fn send_comment(&mut self, now: f64) {
+        if self.workspace_read_only() {
+            self.say(
+                "This workspace is read-only. Your draft is still here.",
+                now,
+            );
+            return;
+        }
         let text = self.comment_draft.text.trim().to_owned();
         let Some(page) = self.thread() else {
             return;
@@ -1287,8 +1757,11 @@ impl App {
             Comments::Ready(list) => list.push(local),
             other => *other = Comments::Ready(vec![local]),
         }
+        self.keep_page(&page);
         self.comment_draft.clear();
-        if self.worker.is_some() {
+        self.remember_comment();
+        self.save_drafts();
+        if self.worker.is_some() || self.is_local() {
             self.send(Job::AddComment {
                 page,
                 text,
@@ -1309,6 +1782,9 @@ impl App {
 
     pub fn edit_comment(&mut self, id: &str) {
         self.menu = None;
+        if self.workspace_read_only() {
+            return;
+        }
         let dark = self.dark.get();
         let Some(c) = self.comment_mut(id) else {
             return;
@@ -1319,9 +1795,18 @@ impl App {
     }
 
     pub fn save_comment_edit(&mut self) {
+        if self.workspace_read_only() {
+            self.say(
+                "This workspace is read-only. Your draft is still here.",
+                self.now,
+            );
+            return;
+        }
         let Some((id, edit)) = self.comment_edit.take() else {
             return;
         };
+        self.remember_comment();
+        self.save_drafts();
         let text = editor::from_edit(&edit);
         if text.is_empty() {
             return;
@@ -1338,8 +1823,13 @@ impl App {
 
     pub fn delete_comment(&mut self, id: &str) {
         self.menu = None;
+        if self.workspace_read_only() {
+            return;
+        }
         if self.comment_edit.as_ref().is_some_and(|(e, _)| e == id) {
             self.comment_edit = None;
+            self.remember_comment();
+            self.save_drafts();
         }
         if let Some(page) = self.thread()
             && let Some(Comments::Ready(list)) = self.comments.get_mut(&page)
@@ -1379,6 +1869,9 @@ impl App {
     /// Adds the draft as a block, after `draft_after` or at the end of the page, reading
     /// Markdown shortcuts ("# ", "- ", "[] ", "> ", "---") for its type.
     pub fn append_draft(&mut self, tx: &mut Tx) {
+        if self.locked() {
+            return;
+        }
         let line = self.draft.text.trim_end().to_owned();
         let Some(page) = self.current.clone() else {
             return;
@@ -1389,7 +1882,10 @@ impl App {
         }
         let new = NewBlock::from_markdown(&line);
         let temp = self.next_temp();
-        let after = self.draft_after.clone();
+        let after = self
+            .draft_after
+            .clone()
+            .filter(|id| self.block(id).is_some());
         let Some(blocks) = self.current_blocks_mut() else {
             return;
         };
@@ -1416,29 +1912,38 @@ impl App {
     pub fn cancel_draft(&mut self) {
         self.draft_after = None;
         self.draft.clear();
+        self.remember_drafts();
+        self.save_drafts();
     }
 
     pub fn delete_block(&mut self, block: &str) {
+        if self.locked() {
+            return;
+        }
         self.menu = None;
-        let back = self.restore_step(block);
+        let Some(back) = self.restore_step(block) else {
+            return;
+        };
         if let Some(blocks) = self.current_blocks_mut() {
             remove_block(blocks, block);
         }
         self.send(Job::Delete {
             block: block.to_owned(),
         });
-        if let Some(back) = back {
-            self.record(back);
-        }
+        self.record(back);
     }
 
     /// Makes an "Untitled" page inside the current page (or a row in the current database) and
     /// opens it with its title ready to type.
     pub fn new_page(&mut self, tx: &mut Tx) {
+        if self.sync == Sync::SignedOut {
+            return;
+        }
         self.menu = None;
         let parent = match self.current.clone() {
             Some(cur) if self.kind_of(&cur) == Kind::Database => Parent::Database(cur),
             Some(cur) => Parent::Page(cur),
+            None if self.is_local() => Parent::Workspace,
             None => {
                 self.say("Open a page first: new pages go inside it.", tx.clock());
                 return;
@@ -1447,24 +1952,52 @@ impl App {
         self.new_page_in(parent, tx);
     }
 
-    pub fn new_page_in(&mut self, parent: Parent, tx: &mut Tx) {
-        self.menu = None;
-        let temp = self.create_page(parent);
-        self.commit_edit();
-        if let Some(cur) = self.current.take() {
-            self.back.push(cur);
+    fn ready_for_row(&mut self, db: &str, action: OnOpen) -> bool {
+        if self.current.as_deref() == Some(db) && (self.load == Load::Loading || self.view_loading)
+        {
+            self.on_open = Some((db.to_owned(), action));
+            return false;
         }
-        self.forward.clear();
-        self.current = Some(temp);
-        self.load = Load::Idle;
-        self.draft = TextEdit::new("");
-        self.draft_after = None;
+        let ready = matches!(self.docs.get(db).map(|d|&d.body),Some(Body::Database{columns,source,..})
+            if !source.is_empty() && columns.iter().any(|c|c.kind=="title"));
+        if !ready {
+            self.say(
+                "Reload the database to get its title property before adding a row.",
+                self.now,
+            );
+        }
+        ready
+    }
+
+    pub fn new_page_in(&mut self, parent: Parent, tx: &mut Tx) {
+        if self.workspace_read_only() || parent == Parent::Workspace && !self.is_local() {
+            return;
+        }
+        if let Parent::Database(db) = &parent
+            && !self.ready_for_row(db, OnOpen::NewRow)
+        {
+            return;
+        }
+        if matches!(&parent, Parent::Page(id) | Parent::Database(id) if self.read_only(id)) {
+            return;
+        }
+        self.menu = None;
+        self.flush_document_inputs();
+        let temp = self.create_page(parent);
+        self.navigate(&temp, true);
         self.start_title_edit(tx);
     }
 
     /// Makes an untitled page under `parent` (a row when it's a database), here and in Notion,
     /// and returns the id it has until Notion answers.
     fn create_page(&mut self, parent: Parent) -> String {
+        let source = match &parent {
+            Parent::Database(db) => self.docs.get(db).and_then(|d| match &d.body {
+                Body::Database { source, .. } => Some(source.clone()),
+                _ => None,
+            }),
+            _ => None,
+        };
         let schema: Vec<notion::Column> = match &parent {
             Parent::Database(db) => match self.docs.get(db).map(|d| &d.body) {
                 Some(Body::Database { columns, .. }) => columns.clone(),
@@ -1494,13 +2027,18 @@ impl App {
             })
             .collect();
         let temp = self.next_temp();
+        let url = if self.is_local() {
+            format!("{}{temp}", local::LINK_PREFIX)
+        } else {
+            String::new()
+        };
         let item = Item {
             id: temp.clone(),
             kind: Kind::Page,
             title: String::new(),
             icon: notion::Icon::None,
             parent: parent.clone(),
-            url: String::new(),
+            url: url.clone(),
         };
         self.items.push(item);
         if let Parent::Database(db) = &parent
@@ -1522,6 +2060,7 @@ impl App {
             });
         }
         if let Parent::Page(p) = &parent {
+            self.keep_page(p);
             self.expanded.insert(p.clone());
         }
         self.docs.insert(
@@ -1530,10 +2069,11 @@ impl App {
                 id: temp.clone(),
                 title: String::new(),
                 icon: notion::Icon::None,
-                url: String::new(),
+                url,
                 cover: None,
                 title_prop: title_prop.clone(),
                 schema,
+                row_source: source.clone(),
                 body: Body::Page {
                     props,
                     blocks: Vec::new(),
@@ -1541,8 +2081,9 @@ impl App {
                 edited: String::new(),
             },
         );
-        if self.worker.is_some() {
+        if self.worker.is_some() || self.is_local() {
             self.send(Job::CreatePage {
+                source,
                 parent,
                 title_prop,
                 title: String::new(),
@@ -1555,10 +2096,16 @@ impl App {
     /// A board lane's "New": a row in the open database with the lane's value, opened in the
     /// side peek with its title ready to type.
     pub fn add_row_in_lane(&mut self, column: &str, value: Option<String>, tx: &mut Tx) {
+        if self.locked() {
+            return;
+        }
         self.menu = None;
         let Some(db) = self.current.clone() else {
             return;
         };
+        if !self.ready_for_row(&db, OnOpen::NewRow) {
+            return;
+        }
         let temp = self.create_page(Parent::Database(db));
         if let Some(v) = value {
             self.set_prop_on(Some(&temp), column, PropValue::Choose(Some(v)), tx.clock());
@@ -1569,6 +2116,9 @@ impl App {
 
     /// Clicking the side peek's title: type a new one.
     pub fn start_peek_title(&mut self, tx: &mut Tx) {
+        if self.locked() || self.peek.as_deref().is_some_and(|id| self.read_only(id)) {
+            return;
+        }
         let Some(title) = self
             .peek
             .as_ref()
@@ -1596,6 +2146,9 @@ impl App {
             return;
         }
         let Some(doc) = self.current_doc() else {
+            if self.load == Load::Loading {
+                self.on_open = self.current.clone().map(|id| (id, OnOpen::Rename));
+            }
             return;
         };
         let mut edit = TextEdit::new(doc.title.as_str());
@@ -1620,6 +2173,9 @@ impl App {
 
     /// Gives page `id` a new title, here (its tab, the sidebar, its row) and in Notion.
     fn rename_page(&mut self, id: &str, title: String) {
+        if self.read_only(id) {
+            return;
+        }
         let id = id.to_owned();
         let kind = self.kind_of(&id);
         let Some(doc) = self.docs.get_mut(&id) else {
@@ -1643,6 +2199,7 @@ impl App {
                 }
             }
         }
+        self.keep_page(&id);
         self.send(Job::Rename {
             id,
             kind,
@@ -1656,15 +2213,25 @@ impl App {
     }
 
     pub fn ask_trash(&mut self, id: &str) {
+        if self.read_only(id) {
+            return;
+        }
         self.menu = None;
         self.confirm_trash = Some(id.to_owned());
     }
 
     /// Moves a page (and the sub-pages under it) to Notion's trash and leaves it.
     pub fn trash(&mut self, now: f64) {
-        let Some(id) = self.confirm_trash.take() else {
+        if let Some(id) = self.confirm_trash.take() {
+            self.trash_page(id, now);
+        }
+    }
+
+    fn trash_page(&mut self, id: String, now: f64) {
+        if self.read_only(&id) {
             return;
-        };
+        }
+        self.flush_document_inputs();
         let kind = self.kind_of(&id);
         let parent = self.item(&id).map(|i| i.parent.clone());
         let mut gone = HashSet::from([id.clone()]);
@@ -1693,19 +2260,46 @@ impl App {
             .filter(|i| gone.contains(&i.id))
             .cloned()
             .collect();
+        let mut detached = Vec::new();
+        self.items.retain(|i| !gone.contains(&i.id));
+        for (page, doc) in &mut self.docs {
+            if gone.contains(page) {
+                continue;
+            }
+            match &mut doc.body {
+                Body::Database { rows, .. } => {
+                    if let Some(index) = rows.iter().position(|r| r.id == id) {
+                        detached.push(Detached::Row {
+                            db: page.clone(),
+                            index,
+                            row: rows.remove(index),
+                        });
+                    }
+                }
+                Body::Page { blocks, .. } => {
+                    if let Some(path) = notion::block_path(blocks, &id) {
+                        let (list, parent) = notion::list_at(blocks, &path);
+                        let index = path[path.len() - 1];
+                        detached.push(Detached::Link {
+                            page: page.clone(),
+                            parent,
+                            index,
+                            block: list.remove(index),
+                        });
+                    }
+                }
+            }
+        }
+        self.show_trash(&title, now);
         self.trashed = Some(Trashed {
             id: id.clone(),
             kind,
-            title,
             items: removed,
-            until: now + 8.0,
+            detached,
         });
-        self.items.retain(|i| !gone.contains(&i.id));
-        for doc in self.docs.values_mut() {
-            match &mut doc.body {
-                Body::Database { rows, .. } => rows.retain(|r| r.id != id),
-                Body::Page { blocks, .. } => remove_block(blocks, &id),
-            }
+        self.tabs.remove_pages(&gone);
+        if self.peek.as_ref().is_some_and(|p| gone.contains(p)) {
+            self.close_peek();
         }
         self.back.retain(|b| !gone.contains(b));
         self.forward.retain(|b| !gone.contains(b));
@@ -1722,12 +2316,17 @@ impl App {
                 self.navigate(&n, false);
             }
         }
+        self.save_tabs();
         self.send(Job::Trash { id, kind });
     }
 
     /// Takes the page just trashed back out and opens it.
     pub fn undo_trash(&mut self) {
         let Some(t) = self.trashed.take() else { return };
+        self.hide_trash();
+        if self.worker.is_some() {
+            self.pending_cache.restore(&t);
+        }
         for item in t.items {
             if self.item(&item.id).is_none() {
                 self.items.push(item);
@@ -1737,12 +2336,38 @@ impl App {
             id: t.id.clone(),
             kind: t.kind,
         });
-        if let Some(parent) = self.item(&t.id).and_then(|i| match &i.parent {
-            Parent::Database(db) => Some(db.clone()),
-            _ => None,
-        }) && self.worker.is_some()
-        {
-            self.docs.remove(&parent);
+        for entry in t.detached {
+            match entry {
+                Detached::Row { db, index, row } => {
+                    if let Some(Body::Database { rows, .. }) =
+                        self.docs.get_mut(&db).map(|d| &mut d.body)
+                        && !rows.iter().any(|r| r.id == row.id)
+                    {
+                        rows.insert(index.min(rows.len()), row);
+                    }
+                }
+                Detached::Link {
+                    page,
+                    parent,
+                    index,
+                    block,
+                } => {
+                    let Some(blocks) = self.docs.get_mut(&page).and_then(Doc::blocks_mut) else {
+                        continue;
+                    };
+                    if notion::find_block(blocks, &block.id).is_some() {
+                        continue;
+                    }
+                    let list = match parent {
+                        None => blocks,
+                        Some(id) => match notion::find_block_mut(blocks, &id) {
+                            Some(p) => &mut p.children,
+                            None => continue,
+                        },
+                    };
+                    list.insert(index.min(list.len()), block);
+                }
+            }
         }
         self.navigate(&t.id, true);
     }
@@ -1771,16 +2396,25 @@ impl App {
         })
     }
 
-    /// The database here that row `page` belongs to: the open one, else an inline one.
+    /// Inline tables live under a page, so the active document is not always the owner.
     fn database_of(&self, page: &str) -> Option<&Doc> {
-        let holds = |d: &Doc| matches!(&d.body, Body::Database { rows, .. } if rows.iter().any(|r| r.id == page));
+        let source = self.docs.get(page).and_then(|d| d.row_source.as_deref());
+        let owns = |d: &Doc| {
+            matches!(&d.body, Body::Database { source: db_source, .. }
+            if source.is_none_or(|id| id == db_source))
+        };
+        if let Some(Parent::Database(id)) = self.item(page).map(|i| &i.parent)
+            && let Some(db) = self.docs.get(id).filter(|d| owns(d))
+        {
+            return Some(db);
+        }
+        let holds = |d: &Doc| {
+            owns(d)
+                && matches!(&d.body, Body::Database { rows, .. } if rows.iter().any(|r| r.id == page))
+        };
         self.current_doc()
             .filter(|d| holds(d))
             .or_else(|| self.docs.values().find(|d| holds(d)))
-            .or_else(|| {
-                self.current_doc()
-                    .filter(|d| matches!(d.body, Body::Database { .. }))
-            })
     }
 
     /// The value of property `name` on page `page`, as its row or page holds it.
@@ -1821,24 +2455,10 @@ impl App {
         self.set_row_prop(&page, &col, value, now);
     }
 
-    /// Ticks a checkbox cell in the open database's table.
-    pub fn toggle_cell(&mut self, row: &str, col_index: usize, now: f64) {
-        let Some(Body::Database { columns, rows, .. }) = self.current_doc().map(|d| &d.body) else {
-            return;
-        };
-        let Some(col) = columns.get(col_index).cloned() else {
-            return;
-        };
-        let on = rows
-            .iter()
-            .find(|r| r.id == row)
-            .and_then(|r| r.cells.get(col_index))
-            .and_then(|c| c.check)
-            .unwrap_or(false);
-        self.set_row_prop(row, &col, PropValue::Check(!on), now);
-    }
-
     fn set_row_prop(&mut self, page: &str, col: &notion::Column, value: PropValue, now: f64) {
+        if self.locked() || self.read_only(page) {
+            return;
+        }
         self.menu = None;
         if let Err(e) = value.to_json(&col.kind) {
             self.say(e, now);
@@ -1869,6 +2489,7 @@ impl App {
                 }
             }
         }
+        self.keep_page(page);
         self.send(Job::SetProp {
             page: page.to_owned(),
             name: col.name.clone(),
@@ -1878,6 +2499,9 @@ impl App {
     }
 
     pub fn start_prop_edit(&mut self, page: Option<&str>, name: &str, tx: &mut Tx) {
+        if self.locked() || page.is_some_and(|id| self.read_only(id)) {
+            return;
+        }
         self.commit_prop_edit(tx.clock());
         self.menu = None;
         let Some(target) = page.map(str::to_owned).or_else(|| self.current.clone()) else {
@@ -1885,7 +2509,7 @@ impl App {
         };
         let raw = self
             .prop_cell(&target, name)
-            .map(|c| c.raw)
+            .map(|c| c.input().to_owned())
             .unwrap_or_default();
         let mut edit = TextEdit::new(raw.as_str());
         edit.anchor = 0;
@@ -1906,20 +2530,18 @@ impl App {
         let Some(target) = page.clone().or_else(|| self.current.clone()) else {
             return;
         };
-        let unchanged = self
-            .prop_cell(&target, &name)
-            .is_none_or(|c| c.raw == edit.text.trim());
-        if !unchanged {
-            self.set_prop_on(
-                page.as_deref(),
-                &name,
-                PropValue::Text(edit.text.clone()),
-                now,
-            );
+        let Some(cell) = self.prop_cell(&target, &name) else {
+            return;
+        };
+        if cell.input() == edit.text.trim() {
+            return;
+        }
+        match cell.edited_value(&edit.text) {
+            Ok(value) => self.set_prop_on(page.as_deref(), &name, value, now),
+            Err(error) => self.say(error, now),
         }
     }
 
-    /// Sets or clears the open page's emoji icon.
     /// The Connect dialog's secret field, or a spare once the dialog is gone.
     pub fn connect_edit(&mut self) -> &mut TextEdit {
         if self.connect.is_some() {
@@ -1948,7 +2570,11 @@ impl App {
         }
     }
 
+    /// Sets or clears the open page’s emoji icon.
     pub fn set_icon(&mut self, emoji: Option<&str>) {
+        if self.locked() {
+            return;
+        }
         self.menu = None;
         let Some(id) = self.current.clone() else {
             return;
@@ -1961,6 +2587,7 @@ impl App {
         if let Some(i) = self.items.iter_mut().find(|i| i.id == id) {
             i.icon = icon;
         }
+        self.keep_page(&id);
         self.send(Job::SetIcon {
             id,
             kind,
@@ -1969,6 +2596,9 @@ impl App {
     }
 
     pub fn remove_cover(&mut self) {
+        if self.locked() {
+            return;
+        }
         self.menu = None;
         let Some(id) = self.current.clone() else {
             return;
@@ -1981,6 +2611,9 @@ impl App {
     }
 
     pub fn open_palette(&mut self, tx: &mut Tx) {
+        if self.sync == Sync::SignedOut || self.settings_open || self.connect.is_some() {
+            return;
+        }
         self.menu = None;
         self.commit_edit();
         self.palette = Some(Palette::new(""));
@@ -1989,6 +2622,9 @@ impl App {
 
     /// "Move to": the palette lists the pages `id` can move into.
     pub fn open_move(&mut self, id: &str, tx: &mut Tx) {
+        if self.read_only(id) {
+            return;
+        }
         self.menu = None;
         self.commit_edit();
         let mut p = Palette::new("");
@@ -2009,6 +2645,9 @@ impl App {
 
     /// Moves page `id` into page `to`, here and in Notion.
     pub fn move_page(&mut self, id: &str, to: &str) {
+        if self.read_only(id) || self.read_only(to) {
+            return;
+        }
         let Some(item) = self.items.iter_mut().find(|i| i.id == id) else {
             return;
         };
@@ -2077,7 +2716,10 @@ impl App {
             if out.len() >= 8 {
                 break;
             }
-            if !out.iter().any(|o| o.id == i.id) && self.palette_snippet(&i.id).is_some() {
+            if self.docs.contains_key(&i.id)
+                && !out.iter().any(|o| o.id == i.id)
+                && self.palette_snippet(&i.id).is_some()
+            {
                 out.push(i);
             }
         }
@@ -2103,6 +2745,16 @@ impl App {
             for b in blocks {
                 let line = match &b.kind {
                     BlockKind::Code { code, .. } => Some(code.clone()),
+                    BlockKind::TableRow(cells) => Some(
+                        cells
+                            .iter()
+                            .map(notion::Text::to_plain)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
+                    BlockKind::Equation(tex) => Some(tex.clone()),
+                    BlockKind::Image { caption, .. } => Some(caption.clone()),
+                    BlockKind::Link { label, .. } => Some(label.clone()),
                     k => k.text().map(notion::Text::to_plain),
                 };
                 if let Some(line) = line {
@@ -2118,7 +2770,17 @@ impl App {
             None
         }
         let line = find(blocks, &words)?;
-        let at = line.to_lowercase().find(words[0]).unwrap_or(0);
+        // Lowercasing can expand a character (İ becomes i + a combining dot).
+        // Map the match back to the original instead of slicing at a folded byte offset.
+        let folded_at = line.to_lowercase().find(words[0])?;
+        let mut bytes = 0;
+        let at = line
+            .char_indices()
+            .find_map(|(i, c)| {
+                bytes += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+                (bytes > folded_at).then_some(i)
+            })
+            .unwrap_or(0);
         let start = line[..at]
             .char_indices()
             .rev()
@@ -2160,12 +2822,16 @@ impl App {
         let _ = self.prefs.set("favorites", &self.favorites);
     }
 
-    pub fn palette_move(&mut self, delta: isize) {
-        let n = self.palette_results().len();
-        if let Some(p) = &mut self.palette
-            && n > 0
-        {
-            p.cursor = (p.cursor() as isize + delta).rem_euclid(n as isize) as usize;
+    pub fn palette_move(&mut self, delta: isize, tx: &mut Tx) {
+        let Some(p) = &self.palette else { return };
+        let results = self.palette_results();
+        if results.is_empty() {
+            return;
+        }
+        let cursor = (p.cursor() as isize + delta).rem_euclid(results.len() as isize) as usize;
+        tx.scroll_into_view(format!("palette-{}", results[cursor].id));
+        if let Some(p) = &mut self.palette {
+            p.cursor = cursor;
             p.cursor_for.clone_from(&p.query.text);
         }
     }
@@ -2181,40 +2847,87 @@ impl App {
         if !known {
             return;
         }
+        if !self.view_loading {
+            self.previous_view = Some(self.db.clone());
+        }
+        self.on_open = None;
+        self.db.month = None;
         self.db.view = Some(id.to_owned());
         self.reset_rules();
-        self.query_view();
+        if self.worker.is_none() {
+            if let Some(Body::Database { result_view, .. }) =
+                self.current_doc_mut().map(|d| &mut d.body)
+            {
+                *result_view = Some(id.to_owned());
+            }
+        } else {
+            self.query_view();
+        }
     }
 
     /// Asks Notion for the rows of the saved view showing, through its filter and sorts.
     fn query_view(&mut self) {
-        let (Some(db), Some(id)) = (self.current.clone(), self.db.view.clone()) else {
+        self.request_rows(None);
+    }
+
+    fn selected_view(&self, db: &str, view: &str) -> bool {
+        self.current.as_deref() == Some(db) && self.db.view.as_deref().unwrap_or_default() == view
+    }
+
+    pub fn load_more(&mut self) {
+        if self.view_loading {
+            return;
+        }
+        let Some(Body::Database {
+            next_cursor: Some(cursor),
+            ..
+        }) = self.current_doc().map(|d| &d.body)
+        else {
             return;
         };
-        let Some(Body::Database {
+        let cursor = cursor.clone();
+        self.previous_view = Some(self.db.clone());
+        self.request_rows(Some(cursor));
+    }
+
+    fn request_rows(&mut self, cursor: Option<String>) {
+        let Some(doc) = self.current_doc() else {
+            return;
+        };
+        let Body::Database {
             columns,
             views,
             source,
             ..
-        }) = self.docs.get(&db).map(|d| &d.body)
+        } = &doc.body
         else {
             return;
         };
-        let Some(view) = views.iter().find(|v| v.id == id).cloned() else {
+        let view = self
+            .db
+            .view
+            .as_ref()
+            .and_then(|id| views.iter().find(|v| v.id == *id))
+            .or_else(|| views.first());
+        let target = view.and_then(|v| v.source.as_ref()).unwrap_or(source);
+        if self.worker.is_none() || target.is_empty() {
             return;
-        };
-        let (columns, source) = (columns.clone(), source.clone());
-        if self.worker.is_some() && !source.is_empty() {
-            self.view_loading = true;
-            self.send(Job::QueryView {
-                db,
-                view: view.id,
-                source,
-                columns,
-                filter: view.filter,
-                sorts: view.sorts,
-            });
         }
+        let job = Job::QueryView {
+            db: doc.id.clone(),
+            view: self.db.view.clone().unwrap_or_default(),
+            source: target.clone(),
+            columns: if target == source {
+                columns.clone()
+            } else {
+                Vec::new()
+            },
+            filter: view.and_then(|v| v.filter.clone()),
+            sorts: view.and_then(|v| v.sorts.clone()),
+            cursor,
+        };
+        self.view_loading = true;
+        self.send(job);
     }
 
     /// "Filter" → a property: a new filter on it, open to set.
@@ -2323,6 +3036,19 @@ impl App {
     /// A Notion link to a page we know opens here; anything else goes to the browser.
     pub fn follow_link(&mut self, url: &str, tx: &mut Tx) {
         self.menu = None;
+        if let Some(link) = url.strip_prefix(local::LINK_PREFIX) {
+            let id = link.split('#').next().unwrap_or_default();
+            if self.is_local() && self.item(id).is_some() {
+                self.go(id, tx.mods().cmd);
+            } else {
+                self.say("That page isn’t in the open local workspace.", tx.clock());
+            }
+            return;
+        }
+        if url.starts_with(local::FILE_PREFIX) {
+            self.save_attachment(url, "Attachment", tx);
+            return;
+        }
         let local = notion_page_id(url).and_then(|hex| {
             self.items
                 .iter()
@@ -2347,12 +3073,16 @@ impl App {
     /// The open page, as Markdown, on the clipboard.
     pub fn copy_markdown(&mut self, tx: &mut Tx) {
         self.menu = None;
-        self.commit_edit();
-        let Some(md) = self.current_doc().map(export::page) else {
+        let Some(doc) = self.current_doc() else {
             return;
         };
+        if self.view_loading {
+            self.say("Wait for the selected view to finish loading.", tx.clock());
+            return;
+        }
+        let (md, message) = export::current(self, doc);
         tx.copy(&md);
-        self.say("Copied as Markdown", tx.clock());
+        self.info(message, tx.clock());
     }
 
     pub fn copy_link(&mut self, id: &str, tx: &mut Tx) {
@@ -2393,6 +3123,14 @@ impl App {
             collect_images(blocks, &mut urls);
         }
         for url in urls {
+            if let Some(local) = &mut self.local
+                && url.starts_with(local::FILE_PREFIX)
+                && self.image_cache.is_some()
+                && !self.images.contains_key(&url)
+            {
+                self.images.insert(url.clone(), Err(String::new()));
+                local.image(&url);
+            }
             if !self.images.contains_key(&url)
                 && self.worker.is_some()
                 && self.image_cache.is_some()
@@ -2417,47 +3155,106 @@ impl App {
             }
             if self.worker.is_some() {
                 self.send(Job::Inline { id: db });
-            } else if let Some(d) = demo::doc(&db) {
-                self.docs.insert(db, d);
+            } else {
+                #[cfg(any(test, debug_assertions, feature = "tooling"))]
+                if let Some(d) = demo::doc(&db) {
+                    self.docs.insert(db, d);
+                }
             }
         }
     }
 
-    fn replace_temp(&mut self, temp: &str, real: &str) {
-        let swap = |s: &mut String| {
-            if s == temp {
-                *s = real.to_owned();
+    fn deliver(&mut self, done: Done, now: f64, tx: &mut Tx) {
+        let focus = match &done {
+            Done::Placed { temp, block, .. } | Done::RemovalFailed { temp, block, .. } => {
+                if self
+                    .editing
+                    .as_ref()
+                    .is_some_and(|e| e.block == *temp && e.edit.focused)
+                {
+                    Some(format!("b-{}/text", block.id))
+                } else if self
+                    .code_edit
+                    .as_ref()
+                    .is_some_and(|e| e.block == *temp && e.edit.focused)
+                {
+                    Some(format!("code-{}", block.id))
+                } else {
+                    self.cell_edit
+                        .as_ref()
+                        .filter(|e| e.row == *temp && e.edit.focused)
+                        .map(|e| tables::cell_key(&block.id, e.col))
+                }
             }
+            _ => None,
         };
-        if let Some(c) = &mut self.current {
-            swap(c);
-        }
-        self.back.iter_mut().for_each(swap);
-        self.forward.iter_mut().for_each(swap);
-        if self.expanded.remove(temp) {
-            self.expanded.insert(real.to_owned());
-        }
-        for item in &mut self.items {
-            match &mut item.parent {
-                Parent::Page(p) | Parent::Database(p) => swap(p),
-                _ => {}
+        let result = match &done {
+            Done::Stale(inner) => inner.as_ref(),
+            other => other,
+        };
+        let completed = match result {
+            Done::Opened { seq, doc } => *seq == self.seq && self.current.as_ref() == Some(&doc.id),
+            Done::ViewLoaded { db, view, .. } => self.selected_view(db, view),
+            Done::OpenFailed { seq, .. } if *seq == self.seq => {
+                self.on_open = None;
+                false
+            }
+            Done::ViewRows {
+                db,
+                view,
+                rows: Err(_),
+            } if self.selected_view(db, view) => {
+                self.on_open = None;
+                false
+            }
+            _ => false,
+        };
+        self.apply(done, now);
+        if completed
+            && self.load == Load::Idle
+            && !self.view_loading
+            && let Some((id, action)) = self.on_open.take()
+            && self.current.as_ref() == Some(&id)
+        {
+            match action {
+                OnOpen::Rename => self.start_title_edit(tx),
+                OnOpen::NewRow => self.new_page(tx),
+                OnOpen::NewTab => self.new_tab_page(tx),
             }
         }
-        if let Some(mut d) = self.docs.remove(temp) {
-            d.id = real.to_owned();
-            self.docs.insert(real.to_owned(), d);
-        }
-        for doc in self.docs.values_mut() {
-            if let Body::Database { rows, .. } = &mut doc.body {
-                rows.iter_mut().for_each(|r| swap(&mut r.id));
-            }
+        if let Some(key) = focus {
+            tx.focus(key, false);
         }
     }
 
     fn apply(&mut self, done: Done, now: f64) {
         match done {
+            Done::QueueUnavailable(error) => {
+                self.say(
+                    format!("Can’t open local changes. {error} Reopen Produktive to retry."),
+                    now,
+                );
+            }
+            Done::Recovered { snapshot, floor } => {
+                self.temp = self.temp.max(floor);
+                if let Some(data) = snapshot {
+                    self.restore_recovery(*data);
+                }
+            }
+            Done::Stale(result) => self.stale_read(*result, now),
+            Done::CachedSession { identity, drafts } => {
+                if matches!(
+                    self.token_source,
+                    Some(TokenSource::Env | TokenSource::Temporary)
+                ) && let Some((id, name)) = identity
+                {
+                    self.workspace = Some(id);
+                    self.temporary_name = Some(name);
+                }
+                self.load_drafts(drafts);
+            }
             Done::Cached { items, name } => {
-                if self.items.is_empty() {
+                if self.items.is_empty() && !self.pending_cache.workspace_pending() {
                     self.items = items;
                     self.first_name = name;
                     self.open_first();
@@ -2466,12 +3263,19 @@ impl App {
             Done::CachedDoc { doc } => {
                 if !self.docs.contains_key(&doc.id) {
                     let id = doc.id.clone();
+                    if self.current.as_ref() == Some(&id)
+                        && let Body::Database { result_view, .. } = &doc.body
+                    {
+                        self.db.view.clone_from(result_view);
+                    }
                     self.docs.insert(id.clone(), doc);
                     self.want_images(&id);
                     self.want_databases(&id);
                 }
             }
             Done::UploadFailed { temp, name, error } => {
+                self.images.remove(&format!("local:{temp}"));
+                self.images.remove(&format!("{}{temp}", local::FILE_PREFIX));
                 for doc in self.docs.values_mut() {
                     if let Some(blocks) = doc.blocks_mut() {
                         remove_block(blocks, &temp);
@@ -2487,20 +3291,31 @@ impl App {
             } => {
                 self.loading_toggles.remove(&block);
                 match children {
-                    Ok(list) => {
+                    Ok(mut list) => {
+                        self.toggle_errors.remove(&block);
                         if let Some(b) = self
                             .docs
                             .get_mut(&page)
                             .and_then(Doc::blocks_mut)
                             .and_then(|bs| notion::find_block_mut(bs, &block))
                         {
+                            notion::merge_children(&mut list, &mut b.children);
                             b.children = list;
                             b.unloaded = false;
                         }
+                        self.cache_doc(&page);
                         self.want_images(&page);
+                        self.want_databases(&page);
+                        self.load_toggles(&page);
                     }
-                    Err(e) => self.say(format!("Couldn't open the toggle: {e}"), now),
+                    Err(e) => {
+                        self.toggle_errors.insert(block, e.clone());
+                        self.say(format!("Couldn't load nested content. {e}"), now);
+                    }
                 }
+            }
+            Done::InlineFailed { id } => {
+                self.asked_inline.remove(&id);
             }
             Done::Inline { doc } => {
                 if self.current.as_deref() != Some(doc.id.as_str()) {
@@ -2508,8 +3323,23 @@ impl App {
                 }
             }
             Done::Synced { items, name, me } => {
-                if let Some(me) = &me {
-                    self.remember_workspace(me);
+                if let Some(me) = me.as_ref().filter(|me| !me.workspace_id.is_empty()) {
+                    if let Some(store) = self.worker.as_ref().and_then(Worker::cache) {
+                        store.save(cache::Save::Identity(
+                            me.workspace_id.clone(),
+                            me.workspace_name.clone(),
+                        ));
+                    }
+                    if matches!(
+                        self.token_source,
+                        Some(TokenSource::Env | TokenSource::Temporary)
+                    ) {
+                        // Never overwrite the preferred vault account or create an unusable vault menu entry.
+                        self.workspace = Some(me.workspace_id.clone());
+                        self.temporary_name = Some(me.workspace_name.clone());
+                    } else {
+                        self.remember_workspace(me);
+                    }
                     if let Some(token) = self.legacy_token.take()
                         && secret::save_for(&me.workspace_id, &token).is_ok()
                     {
@@ -2531,22 +3361,97 @@ impl App {
                 if name.is_some() {
                     self.first_name = name;
                 }
+                self.cache_workspace();
                 self.open_first();
+            }
+            Done::SyncFailed(e) if e == notion::AUTH_ERROR => {
+                if self.items.is_empty() && self.docs.is_empty() && !self.unsaved() {
+                    // The empty shell has nothing to offer offline. Keep the saved
+                    // account intact until verification of a replacement succeeds.
+                    let from_env = self.token_source == Some(TokenSource::Env);
+                    self.worker = None;
+                    self.token_source = None;
+                    self.legacy_token = None;
+                    self.sync = Sync::SignedOut;
+                    self.clear_session();
+                    self.connect = Some(Connect {
+                        error: Some(if from_env {
+                            "Notion rejected NOTION_TOKEN. Update or unset it before the next launch.".into()
+                        } else {
+                            "Your saved connection expired. Paste a new secret to sign in again."
+                                .into()
+                        }),
+                        ..Connect::new()
+                    });
+                } else {
+                    self.reject_credential();
+                }
+            }
+            Done::SyncFailed(e) if self.needs_reconnect() => {
+                self.quiet_sync = false;
+                self.say(format!("Couldn't verify the connection. {e}"), now);
             }
             Done::SyncFailed(_) if self.quiet_sync => self.quiet_sync = false,
             Done::SyncFailed(e) => {
-                if self.items.is_empty() {
+                if self.items.is_empty() && !self.pending_cache.workspace_pending() {
                     self.sync = Sync::Failed(e);
                 } else {
                     self.sync = Sync::Ready;
-                    self.offline = true;
-                    self.say(format!("Offline. Showing the saved copy. {e}"), now);
+                    // The sidebar already signals an offline copy. A refusal
+                    // needs an explanation even when cached pages are visible.
+                    self.offline = notion::is_transient(&e);
+                    if !self.offline {
+                        self.say(format!("Couldn’t refresh this workspace. {e}"), now);
+                    }
                 }
             }
-            Done::Opened { seq, doc } => {
-                if seq == self.seq {
+            Done::Opened { seq, mut doc } => {
+                if seq != 0 && (seq != self.seq || self.current.as_ref() != Some(&doc.id)) {
+                    return;
+                }
+                if seq != 0 {
                     self.load = Load::Idle;
                     self.offline = false;
+                }
+                let active = self.current.as_deref() == Some(&doc.id)
+                    || self.peek.as_deref() == Some(&doc.id);
+                if self.docs.contains_key(&doc.id)
+                    && ((active && self.editing_document())
+                        || self.worker.as_ref().is_some_and(|w| !w.idle()))
+                {
+                    return;
+                }
+                if let Body::Database {
+                    result_view, views, ..
+                } = &doc.body
+                {
+                    let open = self.current.as_ref() == Some(&doc.id);
+                    let desired = if open {
+                        self.db.view.as_ref()
+                    } else {
+                        self.saved_views
+                            .get(&doc.id)
+                            .and_then(|db| db.view.as_ref())
+                    };
+                    if open && self.view_loading {
+                        return;
+                    }
+                    if desired != result_view.as_ref() {
+                        if desired.is_some_and(|id| !views.iter().any(|v| &v.id == id)) {
+                            self.saved_views.remove(&doc.id);
+                            if open {
+                                self.db = DbView::default();
+                                self.db_filter.clear();
+                                self.say(
+                                    "That view no longer exists. Showing the first view.",
+                                    now,
+                                );
+                            }
+                        } else if self.docs.contains_key(&doc.id) {
+                            // A later selection superseded this whole-database read.
+                            return;
+                        }
+                    }
                 }
                 if self.current.as_deref() == Some(doc.id.as_str()) {
                     let _ = self.prefs.set("last", &doc.id);
@@ -2554,12 +3459,6 @@ impl App {
                 if let Some(item) = self.items.iter_mut().find(|i| i.id == doc.id) {
                     item.title.clone_from(&doc.title);
                     item.icon = doc.icon.clone();
-                }
-                let busy = self.current.as_deref() == Some(doc.id.as_str())
-                    && (self.editing.is_some() || self.title_edit.is_some());
-                let saving = seq == 0 && self.worker.as_ref().is_some_and(|w| !w.idle());
-                if busy || saving {
-                    return;
                 }
                 let id = doc.id.clone();
                 let open = self.current.as_deref() == Some(id.as_str());
@@ -2572,18 +3471,40 @@ impl App {
                     self.follow_columns(&old, &new);
                 }
                 let database = matches!(doc.body, Body::Database { .. });
+                if let Some(blocks) = doc.blocks_mut()
+                    && let Some(old) = self.docs.get_mut(&id).and_then(Doc::blocks_mut)
+                {
+                    notion::merge_children(blocks, old);
+                }
+                if self.peek.as_deref() == Some(&id) {
+                    self.peek_error = None;
+                }
                 self.docs.insert(id.clone(), doc);
+                self.cache_doc(&id);
                 self.want_images(&id);
                 self.want_databases(&id);
                 if open && !database {
                     self.scan_comments(&id);
                     self.load_toggles(&id);
                 }
-                if open && database && self.db.view.is_some() {
-                    self.query_view();
+                if database {
+                    self.reconcile_rows(&id);
+                }
+            }
+            Done::PeekFailed { id, error } => {
+                if self.peek.as_deref() == Some(&id) {
+                    self.apply(Done::OpenFailed { seq: 0, error }, now);
                 }
             }
             Done::OpenFailed { seq, error } => {
+                if error == notion::AUTH_ERROR {
+                    self.reject_credential();
+                }
+                if seq == 0 && self.peek.is_some() {
+                    self.peek_error = Some(error.clone());
+                    self.say(format!("Couldn't load this row. {error}"), now);
+                    return;
+                }
                 if seq == self.seq {
                     let cached = self
                         .current
@@ -2591,46 +3512,16 @@ impl App {
                         .is_some_and(|c| self.docs.contains_key(c));
                     if cached {
                         self.load = Load::Idle;
-                        self.offline = true;
-                        self.say(format!("Showing the saved copy. {error}"), now);
+                        self.offline = notion::is_transient(&error);
+                        if !self.offline && error != notion::AUTH_ERROR {
+                            self.say(format!("Couldn’t refresh this page. {error}"), now);
+                        }
                     } else {
                         self.load = Load::Failed(error);
                     }
                 }
             }
-            Done::Placed { page, temp, block } => {
-                self.history.placed(&temp, &block.id);
-                if let Some(blocks) = self.docs.get_mut(&page).and_then(Doc::blocks_mut)
-                    && let Some(b) = notion::find_block_mut(blocks, &temp)
-                {
-                    let keep_text = b.kind.text().cloned();
-                    let mut placed = block.clone();
-                    if let (Some(t), Some(nt)) = (keep_text, placed.kind.text_mut()) {
-                        *nt = t;
-                    }
-                    if let BlockKind::Todo { checked, .. } = &mut placed.kind
-                        && let BlockKind::Todo { checked: now, .. } = b.kind
-                    {
-                        *checked = now;
-                    }
-                    placed.children = std::mem::take(&mut b.children);
-                    if let (BlockKind::Image { url: shown, .. }, BlockKind::Image { url, .. }) =
-                        (&b.kind, &mut placed.kind)
-                        && shown.starts_with("local:")
-                    {
-                        url.clone_from(shown);
-                    }
-                    *b = placed;
-                }
-                if self.draft_after.as_deref() == Some(temp.as_str()) {
-                    self.draft_after = Some(block.id.clone());
-                }
-                if self.editing.as_ref().is_some_and(|e| e.block == temp)
-                    && let Some(e) = &mut self.editing
-                {
-                    e.block.clone_from(&block.id);
-                }
-            }
+            Done::Placed { page, temp, block } => self.placed(&page, &temp, block),
             Done::Created { temp, item } => {
                 let real = item.id.clone();
                 if let Some(i) = self.items.iter_mut().find(|i| i.id == temp) {
@@ -2643,72 +3534,140 @@ impl App {
                 }
             }
             Done::CreateFailed { temp, error } => {
-                self.items.retain(|i| i.id != temp);
-                self.docs.remove(&temp);
-                for doc in self.docs.values_mut() {
-                    if let Body::Database { rows, .. } = &mut doc.body {
-                        rows.retain(|r| r.id != temp);
+                self.keep_page(&temp);
+                self.save_failed(format!(
+                    "Couldn't create this page. Your draft is still here. {error}"
+                ));
+            }
+            Done::RemovalFailed {
+                page,
+                temp,
+                block,
+                error,
+                ..
+            } => {
+                self.placed(&page, &temp, block);
+                self.save_failed(format!("The new block was saved, but the original remains. Retry removes only the original. {error}"));
+            }
+            Done::Waiting => {}
+            Done::Written => {
+                if self.worker.as_ref().is_some_and(Worker::idle) {
+                    self.save_finished();
+                    self.cache_accepted_writes();
+                    if self.offline {
+                        // Recheck the connection promptly after replay.
+                        self.next_sync = now + 1.;
                     }
+                    self.confirm_exit = None;
                 }
-                if self.current.as_deref() == Some(temp.as_str()) {
-                    self.current = None;
-                    self.title_edit = None;
-                    if let Some(prev) = self.back.pop() {
-                        self.navigate(&prev, false);
-                    }
-                }
-                self.say(format!("Couldn't make the page: {error}"), now);
             }
             Done::BlockComments(found) => {
-                for (block, list) in found {
-                    self.comments.insert(block, Comments::Ready(list));
+                for (id, list) in found {
+                    self.merge_comments(id, list);
                 }
             }
-            Done::Comments { page, comments } => {
-                let state = match comments {
-                    Ok(list) => Comments::Ready(list),
-                    Err(e) => Comments::Failed(e),
-                };
-                self.comments.insert(page, state);
-            }
+            Done::Comments { page, comments } => match comments {
+                Ok(list) => self.merge_comments(page, list),
+                Err(e) if matches!(self.comments.get(&page),Some(Comments::Ready(v)) if !v.is_empty()) => {
+                    self.say(e, now)
+                }
+                Err(e) => {
+                    self.comments.insert(page, Comments::Failed(e));
+                }
+            },
             Done::Commented {
                 page,
                 temp,
                 comment,
-            } => match comment {
-                Ok(c) => {
-                    if let Some(Comments::Ready(list)) = self.comments.get_mut(&page)
-                        && let Some(x) = list.iter_mut().find(|x| x.id == temp)
-                    {
-                        *x = c;
-                    }
+            } => self.complete_comment(page, temp, comment, now),
+            Done::ViewLoaded {
+                db,
+                view,
+                source,
+                columns,
+                batch,
+                append,
+            } => {
+                if !self.selected_view(&db, &view) {
+                    return;
                 }
-                Err(e) => {
-                    if let Some(Comments::Ready(list)) = self.comments.get_mut(&page) {
-                        list.retain(|x| x.id != temp);
-                    }
-                    self.say(format!("Couldn't add the comment: {e}"), now);
+                let Some(Body::Database {
+                    source: old_source,
+                    columns: old_columns,
+                    rows,
+                    next_cursor,
+                    result_view,
+                    ..
+                }) = self.docs.get_mut(&db).map(|d| &mut d.body)
+                else {
+                    return;
+                };
+                if append && *old_source != source {
+                    self.view_loading = false;
+                    self.say("The data source changed. Reload the view.", now);
+                    return;
                 }
-            },
+                *old_source = source;
+                *old_columns = columns;
+                *next_cursor = batch.next;
+                *result_view = self.db.view.clone();
+                let mut incoming = batch.rows;
+                if append {
+                    let ids: HashSet<_> = rows.iter().map(|row| row.id.as_str()).collect();
+                    incoming.retain(|row| !ids.contains(row.id.as_str()));
+                    rows.extend(incoming);
+                } else {
+                    *rows = incoming;
+                }
+                self.view_loading = false;
+                self.previous_view = None;
+                self.reconcile_rows(&db);
+                self.cache_doc(&db);
+            }
             Done::ViewRows { db, view, rows } => {
-                if self.db.view.as_deref() != Some(view.as_str()) {
+                if !self.selected_view(&db, &view) {
                     return;
                 }
                 self.view_loading = false;
                 match rows {
                     Ok(new) => {
-                        if let Some(Body::Database { rows, .. }) =
-                            self.docs.get_mut(&db).map(|d| &mut d.body)
+                        if let Some(Body::Database {
+                            rows, result_view, ..
+                        }) = self.docs.get_mut(&db).map(|d| &mut d.body)
                         {
+                            result_view.clone_from(&self.db.view);
                             *rows = new;
                         }
+                        self.previous_view = None;
+                        self.reconcile_rows(&db);
                     }
-                    Err(e) => self.say(format!("Couldn't load the view: {e}"), now),
+                    Err(e) => {
+                        self.db = self.previous_view.take().unwrap_or_default();
+                        if let Some(Body::Database { result_view, .. }) =
+                            self.docs.get_mut(&db).map(|d| &mut d.body)
+                        {
+                            result_view.clone_from(&self.db.view);
+                        }
+                        self.db_filter = TextEdit::new(self.db.filter.as_str());
+                        self.say(format!("Couldn't load the view. {e}"), now);
+                    }
                 }
             }
-            Done::Image { url, bytes } => {
+            Done::Image {
+                url,
+                bytes,
+                downloaded,
+            } => {
                 let loaded = match (bytes, &self.image_cache) {
-                    (Ok(b), Some(cache)) => Ok(cache.load(b)),
+                    (Ok(b), Some(images)) => {
+                        let data: std::sync::Arc<[u8]> = b.into();
+                        if downloaded
+                            && let Some(store) = self.worker.as_ref().and_then(Worker::cache)
+                        {
+                            store.save(cache::Save::Image(url.clone(), data.clone()));
+                        }
+                        Ok(images.load(data))
+                    }
                     (Err(e), _) => Err(e),
                     (Ok(_), None) => Err("No image cache".into()),
                 };
@@ -2716,33 +3675,43 @@ impl App {
             }
             Done::Schema { doc, error } => {
                 if let Some(e) = error {
-                    self.say(format!("Couldn't change the property: {e}"), now);
+                    self.save_failed(format!("Couldn't change the property. {e}"));
+                    return;
                 }
                 if let Some(doc) = doc {
                     self.apply(Done::Opened { seq: 0, doc }, now);
                 }
             }
-            Done::WriteFailed(e) => self.say(format!("Couldn't save to Notion: {e}"), now),
+            Done::WriteFailed(e) => self.save_failed(format!("Couldn't save to Notion. {e}")),
         }
     }
 
     /// Picks up changes made in Notion: the open page when it changed there (never while
     /// something here is being typed or saved), and the sidebar now and then.
     fn refresh(&mut self, now: f64) {
+        if self.needs_reconnect() {
+            self.next_refresh = now + REFRESH_SECS;
+            self.next_sync = now + SYNC_SECS;
+            return;
+        }
         let Some(w) = &self.worker else {
             return;
         };
         let idle = w.idle();
         if now >= self.next_refresh {
             self.next_refresh = now + REFRESH_SECS;
-            let busy =
-                self.editing.is_some() || self.title_edit.is_some() || self.load == Load::Loading;
+            let busy = self.editing_document() || self.view_loading || self.load == Load::Loading;
             if let (false, true, Some(id)) = (busy, idle, self.current.clone())
                 && let Some(edited) = self.docs.get(&id).map(|d| d.edited.clone())
                 && !edited.is_empty()
             {
                 let kind = self.kind_of(&id);
-                self.send(Job::Refresh { id, kind, edited });
+                self.send(Job::Refresh {
+                    id,
+                    kind,
+                    edited,
+                    view: self.db.view.clone(),
+                });
             }
         }
         if now >= self.next_sync {
@@ -2763,6 +3732,11 @@ impl App {
         if keep {
             return;
         }
+        // An external removal is a navigation too. Save the original page’s
+        // fields before either tab restoration or an empty workspace clears it.
+        if self.current.is_some() {
+            self.flush_document_inputs();
+        }
         let home = self.startup == settings::Startup::Home;
         if !home && self.restore_tabs() {
             return;
@@ -2777,6 +3751,17 @@ impl App {
         self.forward.clear();
         if let Some(id) = first {
             self.navigate(&id, false);
+        } else {
+            self.tabs = tabs::Tabs::default();
+            self.peek = None;
+            self.menu = None;
+            self.comment_on = None;
+            self.comment_edit = None;
+            self.comment_draft.clear();
+            self.draft.clear();
+            self.draft_after = None;
+            self.history.clear();
+            self.load = Load::Idle;
         }
     }
 }
@@ -2810,11 +3795,23 @@ fn remove_block(blocks: &mut Vec<Block>, id: &str) {
 
 /// The page id at the end of a Notion link ("/Page-title-<32 hex>" or notion.so/<32 hex>), without dashes.
 pub fn notion_page_id(url: &str) -> Option<String> {
-    if !(url.starts_with('/') || url.contains("notion.so")) {
-        return None;
-    }
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    let last = path.rsplit('/').next().unwrap_or(path).replace('-', "");
+    let path = if url.starts_with('/') && !url.starts_with("//") {
+        url.split(['?', '#']).next()?.to_owned()
+    } else {
+        let parsed = url::Url::parse(url).ok()?;
+        let host = parsed.host_str()?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !(host == "notion.so" || host.ends_with(".notion.so"))
+        {
+            return None;
+        }
+        parsed.path().to_owned()
+    };
+    let last = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()?
+        .replace('-', "");
     let hex: String = last
         .chars()
         .rev()
@@ -2826,6 +3823,21 @@ pub fn notion_page_id(url: &str) -> Option<String> {
     (hex.len() == 32 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| hex.to_lowercase())
 }
 
+fn isolated_run() -> bool {
+    std::env::var_os("PRODUKTIVE_DEMO").is_some()
+        || std::env::var_os("RUNTION_DEMO").is_some()
+        || rendering()
+}
+
+fn rendering() -> bool {
+    std::env::args().any(|a| {
+        matches!(
+            a.as_str(),
+            "--snap" | "--scene" | "--script" | "--tree" | "--plan" | "--list-scenes" | "--trace"
+        )
+    })
+}
+
 fn setup(s: &mut App, waker: rune::Waker) {
     s.image_cache = Some(ImageCache::new(waker.clone()));
     s.math.set_waker(waker.clone());
@@ -2834,17 +3846,22 @@ fn setup(s: &mut App, waker: rune::Waker) {
         waker: waker.clone(),
     });
     s.waker = Some(waker);
-    if s.sync != Sync::Demo || std::env::var_os("RUNTION_DEMO").is_some() {
+    if s.sync != Sync::SignedOut || isolated_run() {
         return;
     }
     if let Some(token) = App::token() {
         s.go_live(token, TokenSource::Env);
         return;
     }
+    if s.workspace.as_deref() == Some(local::ID) {
+        s.open_local();
+        return;
+    }
     let saved = s.workspace.clone().and_then(|ws| secret::load_for(&ws));
     if let Some(token) = saved {
         s.go_live(token, TokenSource::Vault);
     } else if let Some(token) = secret::load() {
+        s.workspace = None;
         s.legacy_token = Some(token.clone());
         s.go_live(token, TokenSource::Vault);
     }
@@ -2855,22 +3872,29 @@ const REFRESH_SECS: f64 = 30.0;
 const SYNC_SECS: f64 = 300.0;
 
 fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    s.now = now;
+    // Windows can cancel a session shutdown after the quit hook ran.
+    #[cfg(windows)]
+    if !rune::quitting()
+        && let Some(w) = &s.worker
+    {
+        w.set_closing(false);
+    }
     let mut changed = s.math.changed();
+    if let Some(c) = &mut s.connect
+        && !s.settings_open
+        && !c.checking
+        && std::mem::take(&mut c.focus)
+    {
+        tx.focus("connect-token", false);
+        changed = true;
+    }
+    changed |= s.finish_file_reads(now);
+    changed |= s.poll_local(tx);
     s.keep_window(now, tx);
     s.refresh(now);
     if s.worker.is_some() {
         wake_by(tx, (s.next_refresh - now).min(s.next_sync - now));
-    }
-    if s.notice.as_ref().is_some_and(|(_, until)| now >= *until) {
-        s.notice = None;
-        changed = true;
-    }
-    if s.trashed.as_ref().is_some_and(|t| now >= t.until) {
-        s.trashed = None;
-        changed = true;
-    }
-    if let Some(t) = &s.trashed {
-        wake_by(tx, t.until - now);
     }
     if s.copied.is_some() && now >= s.copied_until {
         s.copied = None;
@@ -2879,18 +3903,16 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let checked = std::mem::take(&mut *s.checked.lock().expect("connect results"));
     for result in checked {
         changed = true;
+        if !s.connect.as_ref().is_some_and(|c| c.checking) {
+            continue;
+        }
         match result {
-            Ok((token, me, note)) => {
-                s.connect = None;
-                s.remember_workspace(&me);
-                s.set_workspace(Some(me.workspace_id.clone()));
-                s.go_live(token, TokenSource::Vault);
-                if me.first_name.is_some() {
-                    s.first_name = me.first_name;
+            Ok((token, me, origin)) => {
+                if s.workspace != origin || s.waker.is_none() {
+                    s.cancel_connect();
+                    continue;
                 }
-                if let Some(n) = note {
-                    s.say(n, now);
-                }
+                s.accept_connection(token, me, now, secret::save_for);
             }
             Err(e) => {
                 if let Some(c) = &mut s.connect {
@@ -2902,13 +3924,13 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
     let found = s.updates.as_ref().map(Updates::take).unwrap_or_default();
     for u in found {
-        if matches!(s.update, Update::Checking) && u == Update::UpToDate && now > 1.0 {
-            s.say(
-                format!("Runtion {} is the newest version.", updater::VERSION),
-                now,
-            );
-        }
         s.update = u;
+        if s.should_auto_install() {
+            s.install_update();
+        } else {
+            s.update_toast(now);
+        }
+        s.automatic_check = false;
         changed = true;
     }
     if updater::enabled() && s.updates.is_some() {
@@ -2922,19 +3944,20 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                 Update::Idle | Update::UpToDate | Update::Failed(_)
             ) && let Some(u) = &s.updates
             {
-                u.run(None, s.auto_update);
+                s.automatic_check = true;
+                s.update = Update::Checking;
+                u.run(None);
+                changed = true;
             }
         }
         wake_by(tx, s.next_update_check - now);
     }
     let done = s.worker.as_ref().map(Worker::take).unwrap_or_default();
     for d in done {
-        s.apply(d, now);
+        s.deliver(d, now, tx);
         changed = true;
     }
-    if let Some((_, until)) = &s.notice {
-        wake_by(tx, until - now);
-    }
+    changed |= s.tick_notices(now, tx);
     changed
 }
 
@@ -2950,6 +3973,9 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_settings();
         return true;
     }
+    if s.sync == Sync::SignedOut || s.settings_open || s.connect.is_some() {
+        return false;
+    }
     if SEARCH.matches_tx(ev, tx) || SEARCH_P.matches_tx(ev, tx) {
         if s.palette.is_some() {
             s.palette = None;
@@ -2959,7 +3985,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if shell::is_sidebar_toggle(ev) {
-        s.sidebar.toggle();
+        s.sidebar_control().toggle();
         return true;
     }
     if s.palette.is_some() {
@@ -3006,28 +4032,31 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Up and Down move through the search results before the search field takes them as caret moves.
-fn on_key_capture(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+fn on_key_capture(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.palette.is_none() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
     }
     match ev.key {
-        rune::Key::Down => s.palette_move(1),
-        rune::Key::Up => s.palette_move(-1),
+        rune::Key::Down => s.palette_move(1, tx),
+        rune::Key::Up => s.palette_move(-1, tx),
         _ => return false,
     }
     true
 }
 
 fn on_close(s: &mut App, _tx: &mut Tx) {
-    s.commit_edit();
-    s.commit_title();
+    s.prepare_exit();
     let _ = s.prefs.set("sidebar", &s.sidebar.width());
 }
 
 fn app(spec: AppSpec<App>) -> rune::App<App> {
+    ui::install_icons();
     rune::App::new(spec)
         .on_key_capture(on_key_capture)
+        .on_close_request(App::request_close)
+        .on_quit_request(App::request_quit)
         .on_close(on_close)
+        .on_quit(on_close)
 }
 
 /// A window as kept between launches: its size in points and whether it's maximized.
@@ -3040,8 +4069,7 @@ pub struct Frame {
 
 /// The window as the last session left it, unless this run renders a scene.
 fn saved_frame() -> Option<Frame> {
-    let rendering =
-        std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--scene" | "--script"));
+    let rendering = rendering();
     if rendering {
         return None;
     }
@@ -3075,6 +4103,7 @@ impl App {
 fn spec() -> AppSpec<App> {
     AppSpec::<App> {
         min_size: Some((720.0, 480.0)),
+        #[cfg(any(test, debug_assertions, feature = "tooling"))]
         scenes: &[
             ("page", |_| {}),
             ("reading", |s| s.navigate("reading", true)),
@@ -3121,7 +4150,36 @@ fn spec() -> AppSpec<App> {
             ("code", |s| {
                 s.navigate("journal-dec-10", true);
             }),
-            ("settings", |s| s.settings_open = true),
+            ("code-menu", |s| {
+                s.navigate("journal-dec-10", true);
+                s.menu = Some(MenuAt::CodeLang("j10-code".into()));
+            }),
+            ("filter-conditions", |s| {
+                s.navigate("roadmap", true);
+                s.add_filter(2, "rich_text");
+                s.db.op_open = true;
+            }),
+            ("settings", App::open_settings),
+            ("settings-appearance", |s| {
+                s.open_settings();
+                s.settings_pane = settings::Pane::Appearance;
+            }),
+            ("icons-outline", |s| {
+                s.set_icon_style(settings::IconStyle::Outline);
+                s.menu = Some(MenuAt::Page);
+            }),
+            ("icons-solid", |s| {
+                s.set_icon_style(settings::IconStyle::Solid);
+                s.menu = Some(MenuAt::Page);
+            }),
+            ("settings-pages", |s| {
+                s.open_settings();
+                s.settings_pane = settings::Pane::Pages;
+            }),
+            ("settings-search", |s| {
+                s.open_settings();
+                s.settings_search = TextEdit::new("updates");
+            }),
             ("column-menu", |s| {
                 s.navigate("roadmap", true);
                 s.col_name = TextEdit::new("Owner");
@@ -3154,6 +4212,27 @@ fn spec() -> AppSpec<App> {
                     "h-t2".into(),
                     PointerPress { x: 700.0, y: 380.0 },
                 ))
+            }),
+            ("workspace-menu", |s| s.menu = Some(MenuAt::Workspace)),
+            ("turn-into", |s| {
+                s.submenu = true;
+                s.menu = Some(MenuAt::Block(
+                    "h-t2".into(),
+                    PointerPress { x: 224.0, y: 120.0 },
+                ));
+            }),
+            ("block-comments", |s| {
+                s.comment_on = Some("h-t3".into());
+                s.comments_pane.set_open(true);
+                s.load_comments();
+            }),
+            ("view-picker", |s| {
+                s.navigate("roadmap", true);
+                s.menu = Some(MenuAt::Views);
+            }),
+            ("peek", |s| {
+                s.navigate("roadmap", true);
+                s.open_peek("r2");
             }),
             ("nav-menu", |s| {
                 s.menu = Some(MenuAt::Nav(
@@ -3188,11 +4267,40 @@ fn spec() -> AppSpec<App> {
                 s.load = Load::Failed("This page isn't shared with the integration.".into());
             }),
             ("empty-page", |s| s.navigate("recipes", true)),
-            ("notice", |s| {
-                s.notice = Some((
-                    "Couldn't save to Notion: Notion took too long to answer.".into(),
-                    f64::MAX,
-                ))
+            ("notice", |s| s.say("Couldn’t open the link.", 0.)),
+            ("update-error", |s| {
+                s.update = Update::Failed("Check your connection and try again.".into());
+                s.update_toast(0.);
+            }),
+            ("save-failed", |s| {
+                s.save_failed(
+                    "Couldn’t save to Notion. This page isn’t shared with the integration.".into(),
+                );
+            }),
+            ("save-quit", |s| {
+                s.save_failed(
+                    "Couldn’t keep pending changes on this computer. The disk is full.".into(),
+                );
+                s.confirm_exit = Some(saves::Exit::Quit);
+            }),
+            ("empty-workspace", |s| {
+                s.clear_session();
+                s.sync = Sync::Ready;
+            }),
+            ("reconnect", |s| s.reject_credential()),
+            ("disconnect", |s| s.disconnect_prompt = Some(false)),
+            ("peek-error", |s| {
+                s.navigate("roadmap", true);
+                s.peek = Some("r1".into());
+                s.peek_error = Some("This row couldn’t be loaded.".into());
+            }),
+            ("database-more", |s| {
+                s.navigate("roadmap", true);
+                if let Some(Body::Database { next_cursor, .. }) =
+                    s.current_doc_mut().map(|d| &mut d.body)
+                {
+                    *next_cursor = Some("demo".into());
+                }
             }),
             ("collapsed", |s| {
                 s.sidebar = PaneState::new(264.0).range(200.0, 420.0).collapsed()
@@ -3204,7 +4312,7 @@ fn spec() -> AppSpec<App> {
             }),
             ("board", |s| {
                 s.navigate("roadmap", true);
-                s.db.board = true;
+                s.select_view("v-board");
             }),
             ("row-status", |s| {
                 s.navigate("roadmap", true);
@@ -3226,38 +4334,91 @@ fn spec() -> AppSpec<App> {
             ("undo", |s| {
                 s.confirm_trash = Some("trip".into());
                 s.trash(0.0);
-                if let Some(t) = &mut s.trashed {
-                    t.until = f64::MAX;
+            }),
+            ("update-ready", |s| {
+                s.update = Update::Ready("0.2.0".into());
+                s.update_toast(0.);
+            }),
+            ("update-installing", |s| {
+                s.update = Update::Installing("0.2.0".into());
+                s.update_toast(0.);
+            }),
+            ("local-empty", App::preview_local),
+            ("local-settings", |s| {
+                s.preview_local();
+                s.open_settings();
+                s.settings_pane = settings::Pane::Workspace;
+            }),
+            ("local-page", |s| {
+                s.preview_local();
+                let id = s.create_page(Parent::Workspace);
+                s.rename_page(&id, "Weekend plans".into());
+                s.navigate(&id, false);
+                if let Some(blocks) = s.current_blocks_mut() {
+                    for line in [
+                        "Things to do before the trip",
+                        "[] Book the train",
+                        "[] Pack the camera",
+                    ] {
+                        blocks.push(NewBlock::from_markdown(line).local(local::new_id()));
+                    }
                 }
             }),
-            ("update-ready", |s| s.update = Update::Ready("0.2.0".into())),
-            ("update-installing", |s| {
-                s.update = Update::Installing("0.2.0".into())
+            ("local-database", |s| {
+                s.preview_local();
+                let id = s.create_local_database();
+                s.rename_page(&id, "Projects".into());
+                s.navigate(&id, false);
+                for (title, status) in [
+                    ("Build a reading list", "To do"),
+                    ("Plan a trip", "In progress"),
+                    ("Book a studio", "Done"),
+                ] {
+                    let row = s.create_page(Parent::Database(id.clone()));
+                    s.rename_page(&row, title.into());
+                    s.set_prop_on(
+                        Some(&row),
+                        "Status",
+                        PropValue::Choose(Some(status.into())),
+                        0.,
+                    );
+                }
             }),
-            ("connect", |s| {
-                let mut edit = TextEdit::new("ntn_1234567890abcdef");
-                edit.set_secure(true);
-                s.connect = Some(Connect {
-                    edit,
-                    error: None,
-                    checking: false,
-                });
+            ("login", |s| *s = App::new()),
+            ("login-help", |s| {
+                *s = App::new();
+                s.connect.as_mut().unwrap().help = true;
             }),
+            ("login-checking", |s| {
+                *s = App::new();
+                s.connect.as_mut().unwrap().checking = true;
+            }),
+            ("login-error", |s| {
+                *s = App::new();
+                s.connect.as_mut().unwrap().error = Some(
+                    "Notion didn’t accept this secret. Copy it again and try connecting.".into(),
+                );
+            }),
+            ("connect", |s| s.connect = Some(Connect::new())),
             ("connect-error", |s| {
-                let mut edit = TextEdit::new("ntn_wrong");
-                edit.set_secure(true);
-                s.connect = Some(Connect { edit, error: Some("Notion didn't accept that token. Copy the secret again from the integration's page.".into()), checking: false });
+                s.connect = Some(Connect {
+                    error: Some(
+                        "Notion didn’t accept this secret. Copy it again and try connecting."
+                            .into(),
+                    ),
+                    ..Connect::new()
+                });
             }),
             ("solid", |s| s.translucent = false),
         ],
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new("Runtion", (1180.0, 760.0), App::launch, view::view)
+        ..AppSpec::new("Produktive", (1180.0, 760.0), App::launch, view::view)
     }
 }
 
-/// The menu bar's File, View and Go menus (macOS; Windows and Linux have Runtion's own chrome),
+/// The menu bar's File, View and Go menus (macOS; Windows and Linux have Produktive's own chrome),
 /// with the same keys the window takes.
 fn native_menus() -> Vec<rune::MenuItem<App>> {
     use rune::MenuItem as Native;
@@ -3294,10 +4455,14 @@ fn native_menus() -> Vec<rune::MenuItem<App>> {
             .id("search")
             .menu("View")
             .key_equivalent(key("mod+k")),
-        Native::new("Sidebar", |s: &mut App, _: &mut Tx| s.sidebar.toggle())
-            .id("sidebar")
-            .menu("View")
-            .key_equivalent(key("mod+shift+b")),
+        Native::new("Sidebar", |s: &mut App, _: &mut Tx| {
+            if s.sync != Sync::SignedOut {
+                s.sidebar_control().toggle()
+            }
+        })
+        .id("sidebar")
+        .menu("View")
+        .key_equivalent(key("mod+shift+b")),
         Native::new("Comments", |s: &mut App, _: &mut Tx| s.toggle_comments())
             .id("comments")
             .menu("View")
@@ -3314,6 +4479,20 @@ fn native_menus() -> Vec<rune::MenuItem<App>> {
 }
 
 fn main() {
+    // Rune omits the headless CLI from its regular release binary. A script
+    // must not accidentally start an interactive desktop session instead.
+    #[cfg(not(any(debug_assertions, feature = "tooling")))]
+    if rendering() {
+        eprintln!(
+            "Produktive needs the tooling feature to render scenes. Build with cargo build --release --features tooling or use a debug build."
+        );
+        std::process::exit(2);
+    }
+    if !rendering()
+        && let Err(e) = rune::set_app_icon(include_bytes!("../packaging/icon.png").as_slice())
+    {
+        eprintln!("Couldn’t load the Produktive icon. {e}");
+    }
     rune::prewarm_gpu();
     let backdrop = if cfg!(target_os = "windows") {
         WindowBackdrop::Acrylic
@@ -3332,13 +4511,13 @@ fn main() {
     if let Some(f) = frame {
         spec.size = (f.w, f.h);
     }
-    let mut runtion = app(spec).maximized(frame.is_some_and(|f| f.maximized));
+    let mut produktive = app(spec).maximized(frame.is_some_and(|f| f.maximized));
     if cfg!(target_os = "macos") {
         for item in native_menus() {
-            runtion = runtion.menu_item(item);
+            produktive = produktive.menu_item(item);
         }
     }
-    runtion
+    produktive
         .chrome(chrome)
         .window_options(options)
         .window_backdrop(backdrop)

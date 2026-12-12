@@ -188,6 +188,9 @@ impl App {
 
     /// Opens block `id` to write in, the caret at the end.
     pub fn open_code(&mut self, id: &str, tx: &mut Tx) {
+        if self.locked() {
+            return;
+        }
         self.code_standin = None;
         self.code_focus(id, true);
         if let Some(c) = &mut self.code_edit {
@@ -269,6 +272,9 @@ impl App {
 
     /// Picks a code block's language, here and in Notion.
     pub fn set_language(&mut self, id: &str, lang: &str) {
+        if self.locked() {
+            return;
+        }
         self.menu = None;
         self.option_query = TextEdit::new("");
         if self.code_edit.as_ref().is_some_and(|c| c.block == id) {
@@ -305,6 +311,13 @@ fn code_key(id: &str) -> String {
 /// The field a code or equation block writes in: colours for code, the page's mono face.
 fn code_input(s: &App, b: &Block, code: &str, lang: Option<&str>, look: &Look) -> El {
     let id = b.id.clone();
+    if s.locked() {
+        return text(code.to_owned())
+            .font(look.mono())
+            .color(look.text())
+            .wrap()
+            .selectable(true);
+    }
     let editing = s.code_edit.as_ref().filter(|c| c.block == b.id);
     let fresh;
     let edit = match editing {
@@ -348,6 +361,55 @@ fn code_input(s: &App, b: &Block, code: &str, lang: Option<&str>, look: &Look) -
     field
 }
 
+fn language_list(s: &App, b: &Block, language: &str, look: &Look) -> El {
+    let query = s.option_query.text.trim().to_lowercase();
+    let t = &look.t;
+    let find = row().w_full().px(4.0).pt(2.0).pb(4.0).child(
+        notra_ui::InputGroup::new(&s.option_query)
+            .leading_icon(&icons::SEARCH)
+            .size(notra_ui::InputSize::Sm)
+            .placeholder("Search for a language")
+            .label("Search languages")
+            .on_edit(|s: &mut App| &mut s.option_query)
+            .on_submit({
+                let id = b.id.clone();
+                move |s: &mut App, _: &mut Tx| {
+                    let q = s.option_query.text.trim().to_lowercase();
+                    if let Some(l) = LANGUAGES.iter().find(|l| l.contains(q.as_str())) {
+                        s.set_language(&id, l);
+                    }
+                }
+            })
+            .build(t)
+            .key("lang-query"),
+    );
+    let mut rows = col().w_full().gap(2.0);
+    for &l in LANGUAGES.iter().filter(|l| l.contains(query.as_str())) {
+        let id = b.id.clone();
+        rows = rows.child(
+            crate::ui::item(
+                t,
+                format!("lang-{l}"),
+                capital(l),
+                None,
+                Some(l == language),
+            )
+            .on_press(move |s: &mut App| s.set_language(&id, l)),
+        );
+    }
+    crate::ui::list().w(240.0).child(find).child(
+        col()
+            .key("lang-list")
+            .w_full()
+            // Nine complete rows and their gaps, leaving search fixed above the list.
+            .max_h(9.0 * 30.0 + 8.0 * 2.0)
+            .child(rows)
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            }),
+    )
+}
+
 /// A code block: its language (a menu to change it), Copy, the code, and for Mermaid the
 /// diagram it draws.
 pub fn code_block(
@@ -361,15 +423,35 @@ pub fn code_block(
     let k = &look.k;
     let copied = s.copied.as_deref() == Some(b.id.as_str());
     let (id, code_text) = (b.id.clone(), code.to_owned());
-    let copy = text(if copied { "Copied" } else { "Copy" })
+    let copy = row()
         .key("copy")
-        .font(k.ty.small)
-        .color(if copied { look.text() } else { look.muted() })
+        .center_y()
+        .h(28.0)
+        .px(6.0)
+        .mr(-6.0)
+        .gap(6.0)
+        .radius(6.0)
+        .hover_fill(look.wash())
+        .child(
+            rune::icon(if copied { &icons::CHECK } else { &icons::COPY }, 16.0)
+                .color(look.icon())
+                .a11y_hidden(),
+        )
+        .child(
+            text(if copied { "Copied" } else { "Copy" })
+                .font(k.ty.small)
+                .color(if copied { look.text() } else { look.muted() }),
+        )
         .cursor(Cursor::Pointer)
         .role("button")
         .label("Copy code")
         .on_press(move |s: &mut App, tx: &mut Tx| {
-            tx.copy(&code_text);
+            let text = s
+                .code_edit
+                .as_ref()
+                .filter(|e| e.block == id)
+                .map_or(code_text.as_str(), |e| e.edit.text.as_str());
+            tx.copy(text);
             s.copied = Some(id.clone());
             s.copied_until = tx.clock() + 1.5;
             tx.wake_after(std::time::Duration::from_millis(1500));
@@ -397,58 +479,10 @@ pub fn code_block(
                 tx.focus("lang-query", false);
             }
         });
-    let query = s.option_query.text.trim().to_lowercase();
-    let t = &look.t;
-    let find = row().w_full().px(4.0).pt(2.0).pb(4.0).child(
-        notra_ui::Input::new(&s.option_query)
-            .size(notra_ui::InputSize::Sm)
-            .placeholder("Search for a language")
-            .label("Search languages")
-            .on_edit(|s: &mut App| &mut s.option_query)
-            .on_submit({
-                let id = b.id.clone();
-                move |s: &mut App, _: &mut Tx| {
-                    let q = s.option_query.text.trim().to_lowercase();
-                    if let Some(l) = LANGUAGES.iter().find(|l| l.contains(q.as_str())) {
-                        s.set_language(&id, l);
-                    }
-                }
-            })
-            .build(t)
-            .key("lang-query"),
-    );
-    let mut rows = col().w_full().gap(2.0);
-    for &l in LANGUAGES
-        .iter()
-        .filter(|l| l.contains(query.as_str()))
-        .take(40)
-    {
-        let id = b.id.clone();
-        rows = rows.child(
-            crate::ui::item(
-                t,
-                format!("lang-{l}"),
-                capital(l),
-                None,
-                Some(l == language),
-            )
-            .on_press(move |s: &mut App| s.set_language(&id, l)),
-        );
-    }
-    let content = crate::ui::list().w(240.0).child(find).child(
-        col()
-            .key("lang-list")
-            .w_full()
-            .max_h(320.0)
-            .child(rows)
-            .scroll(rune::ScrollSpec {
-                stick_bottom: false,
-            }),
-    );
     let menu = crate::ui::Pop::new(format!("lang-menu-{}", b.id), open).build(
-        t,
+        &look.t,
         trigger,
-        content,
+        || language_list(s, b, language, look),
         |s: &mut App| s.menu = None,
         layer,
     );
@@ -465,7 +499,11 @@ pub fn code_block(
                 .px(16.0)
                 .pt(8.0)
                 .center_y()
-                .child(menu)
+                .child(if s.locked() {
+                    text(capital(language)).font(k.ty.small).color(look.muted())
+                } else {
+                    menu
+                })
                 .child(spacer())
                 .child(copy),
         )
@@ -512,6 +550,9 @@ pub fn equation_block(s: &App, b: &Block, expr: &str, look: &Look) -> El {
     } else {
         Markdown::new(format!("$$\n{}\n$$", shown.trim())).build(&look.k)
     };
+    if s.locked() {
+        return math;
+    }
     col()
         .w_full()
         .my(4.0)
